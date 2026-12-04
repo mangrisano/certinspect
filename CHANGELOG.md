@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-04
+
+### Added
+
+- Standalone Prometheus exporter (`--serve-metrics`) production enhancements:
+  background refresh with stale-while-revalidate caching, `/readyz` readiness
+  endpoint, `/` landing page, `HEAD` support, cached `gzip` compression,
+  `SIGHUP` zero-downtime `--input` target reload (with burst coalescing),
+  concurrent connection cap (`BoundedSemaphore`), and exporter meta-metrics
+  (`certinspect_scrape_duration_seconds`,
+  `certinspect_last_success_timestamp_seconds`,
+  `certinspect_scrape_errors_total`).
+- Additional Prometheus certificate metrics:
+  `certinspect_cert_not_after_timestamp_seconds`, `certinspect_cert_info`
+  (`subject`, `issuer`, `fingerprint_sha256`, `key_type`, `tls_version`), and
+  `certinspect_chain_min_expiry_days` for non-leaf chain certificates.
+- STARTTLS support for PostgreSQL (`--starttls postgres`, default port 5432)
+  and LDAP (`--starttls ldap`, default port 389).
+- ALPN negotiation support via `--alpn PROTO[,PROTO...]`, reporting the
+  selected protocol in text and JSON output.
+- Simplified `README.md` with quick-start, GitHub Actions CI snippet, tool
+  comparison table, and full per-flag reference in `docs/reference.md`.
+- Set `PYTHONDONTWRITEBYTECODE=1` and `PYTHONUNBUFFERED=1` in `Dockerfile` for
+  unbuffered container logs.
+
 ## [2.7.0] - 2026-11-26
 
 ### Added
