@@ -660,7 +660,7 @@ def format_prometheus(
         if info.get("chain_min_expiry_days") is not None:
             chain_min_expiry.append(
                 f'certinspect_chain_min_expiry_days{{target="{label}"}} '
-                f'{info["chain_min_expiry_days"]}'
+                f"{info['chain_min_expiry_days']}"
             )
         if info.get("revocation_status") in (
             RevocationStatus.GOOD,

@@ -3253,7 +3253,12 @@ def test_main_alpn_flag_validation_and_output(monkeypatch, capsys, make_cert):
         captured_kwargs.append(kw)
         return (
             make_cert(san=[host]),
-            {"tls_version": "TLSv1.3", "cipher": "TLS_AES_256_GCM_SHA384", "chain": [], "alpn": "h2"},
+            {
+                "tls_version": "TLSv1.3",
+                "cipher": "TLS_AES_256_GCM_SHA384",
+                "chain": [],
+                "alpn": "h2",
+            },
         )
 
     monkeypatch.setattr("certinspect.cli.get_server_cert", _fake_get)
@@ -3280,6 +3285,7 @@ def test_metrics_server_releases_semaphore_if_thread_spawn_fails(monkeypatch):
 
     server = create_metrics_server("127.0.0.1:19122", lambda: "certinspect_up 1\n")
     try:
+
         def _fail_spawn(self, request, client_address):
             raise RuntimeError("cannot start thread")
 

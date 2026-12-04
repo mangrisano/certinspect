@@ -137,7 +137,9 @@ class MetricsCache:
         with self._state_lock:
             assert self._payload is not None
             if self._cached_plain is None:
-                sep = "" if (not self._payload or self._payload.endswith("\n")) else "\n"
+                sep = (
+                    "" if (not self._payload or self._payload.endswith("\n")) else "\n"
+                )
                 text = (
                     self._payload
                     + sep
@@ -212,7 +214,9 @@ class _MetricsHTTPServer(http.server.ThreadingHTTPServer):
         super().__init__(server_address, RequestHandlerClass)
 
     def process_request(
-        self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+        client_address: object,
     ) -> None:
         if not self._conn_semaphore.acquire(blocking=False):
             self.shutdown_request(request)
@@ -224,7 +228,9 @@ class _MetricsHTTPServer(http.server.ThreadingHTTPServer):
             raise
 
     def process_request_thread(
-        self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+        client_address: object,
     ) -> None:
         try:
             super().process_request_thread(request, client_address)

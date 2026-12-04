@@ -293,7 +293,9 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
             parser.error("--alpn applies to host targets, not --file.")
         parts = [p.strip() for p in args.alpn.split(",")]
         if not parts or any(not p for p in parts):
-            parser.error("--alpn must be a comma-separated list of non-empty protocol names.")
+            parser.error(
+                "--alpn must be a comma-separated list of non-empty protocol names."
+            )
     if args.min_tls_version and args.file:
         parser.error("--min-tls-version applies to host targets, not --file.")
     if args.check_legacy_tls and args.file:
