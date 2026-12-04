@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796396670132,
+  "lastUpdate": 1796397893425,
   "repoUrl": "https://github.com/mangrisano/certinspect",
   "entries": {
     "certinspect benchmarks": [
@@ -1395,6 +1395,51 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.0000011626503537028678",
             "extra": "mean: 8.198074838374303 usec\nrounds: 23357"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "michele.angrisano@gmail.com",
+            "name": "Michele Angrisano",
+            "username": "mangrisano"
+          },
+          "committer": {
+            "email": "michele.angrisano@gmail.com",
+            "name": "Michele Angrisano",
+            "username": "mangrisano"
+          },
+          "distinct": true,
+          "id": "8c326ed0a812b20e87ef98e9a568b79435178c7b",
+          "message": "refactor: extract reloadable targets, inventory entry parser, and meta-metrics formatter",
+          "timestamp": "2026-12-04T16:24:31+01:00",
+          "tree_id": "d06127a83cfffd1a03d169dce9deaa1be0a5bdb4",
+          "url": "https://github.com/mangrisano/certinspect/commit/8c326ed0a812b20e87ef98e9a568b79435178c7b"
+        },
+        "date": 1796397892826,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "benchmarks/bench_perf.py::test_load_certificate",
+            "value": 133296.16761897504,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0000012909781431430726",
+            "extra": "mean: 7.502091154326986 usec\nrounds: 14086"
+          },
+          {
+            "name": "benchmarks/bench_perf.py::test_analyze",
+            "value": 25872.25463266569,
+            "unit": "iter/sec",
+            "range": "stddev: 0.000002639893325037111",
+            "extra": "mean: 38.65144395793878 usec\nrounds: 1142"
+          },
+          {
+            "name": "benchmarks/bench_perf.py::test_format_json",
+            "value": 126155.7690442161,
+            "unit": "iter/sec",
+            "range": "stddev: 0.000001011591794685637",
+            "extra": "mean: 7.926708446044286 usec\nrounds: 23656"
           }
         ]
       }
