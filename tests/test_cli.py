@@ -3298,3 +3298,160 @@ def test_metrics_server_releases_semaphore_if_thread_spawn_fails(monkeypatch):
         assert server._conn_semaphore._value == 64
     finally:
         server.server_close()
+
+
+def test_metrics_server_json_log_format(capsys):
+    from certinspect.server import MetricsCache
+
+    def _boom() -> str:
+        raise RuntimeError("boom")
+
+    cache = MetricsCache(_boom, interval=60.0, log_format="json")
+    assert cache.refresh(raise_on_error=False) is False
+    err_lines = capsys.readouterr().err.strip().splitlines()
+    assert len(err_lines) == 1
+    record = json.loads(err_lines[0])
+    assert record["level"] == "error"
+    assert record["event"] == "metrics_collection_failed"
+    assert record["error"] == "boom"
+    assert "ts" in record
+
+
+def test_main_inventory_per_target_options_and_validation(
+    monkeypatch, capsys, tmp_path, make_cert
+):
+    assert _run_main(monkeypatch, ["--inventory", "inv.toml", "--file", "c.pem"]) == 2
+    assert _run_main(monkeypatch, ["--crl-file", "ca.crl", "--no-verify", "a.com"]) == 2
+
+    bad_inv = tmp_path / "bad.toml"
+    bad_inv.write_text(
+        '[[targets]]\ntarget = "a.com"\nunknown_key = 1\n', encoding="utf-8"
+    )
+    assert _run_main(monkeypatch, ["--inventory", str(bad_inv)]) == 1
+
+    inv = tmp_path / "inventory.toml"
+    inv.write_text(
+        "[[targets]]\n"
+        'target = "db.internal"\n'
+        'label = "prod-pg"\n'
+        'starttls = "postgres"\n'
+        "verify = false\n"
+        "\n"
+        "[[targets]]\n"
+        'target = "10.0.0.5"\n'
+        "port = 8443\n"
+        'servername = "api.example.com"\n'
+        'alpn = ["h2", "http/1.1"]\n'
+        "verify = false\n",
+        encoding="utf-8",
+    )
+
+    calls: list[tuple[str, int, dict]] = []
+
+    def _fake_get(host, port=443, timeout=5.0, **kw):
+        calls.append((host, port, kw))
+        return (
+            make_cert(san=[kw.get("servername") or host]),
+            {
+                "tls_version": "TLSv1.3",
+                "cipher": "TLS_AES_256_GCM_SHA384",
+                "chain": [],
+                "alpn": "h2" if kw.get("alpn") else None,
+            },
+        )
+
+    monkeypatch.setattr("certinspect.cli.get_server_cert", _fake_get)
+    code = _run_main(monkeypatch, ["--inventory", str(inv), "--json", "--schema", "2"])
+    assert code == 0
+    assert calls[0][0] == "db.internal"
+    assert calls[0][1] == 5432
+    assert calls[0][2]["starttls"] == "postgres"
+    assert calls[1][0] == "10.0.0.5"
+    assert calls[1][1] == 8443
+    assert calls[1][2]["servername"] == "api.example.com"
+    assert calls[1][2]["alpn"] == ("h2", "http/1.1")
+    doc = json.loads(capsys.readouterr().out)
+    assert [r["target"] for r in doc["results"]] == ["prod-pg", "10.0.0.5"]
+    assert doc["results"][1]["connection"]["alpn"] == "h2"
+
+
+def test_offline_crl_file_checks_without_network(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    from certinspect import revocation
+    from certinspect.exit_codes import RevocationStatus
+
+    now = datetime.now(timezone.utc)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Offline CA")])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(1)
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+    leaf_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    good_leaf = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "good")]))
+        .issuer_name(ca_name)
+        .public_key(leaf_key.public_key())
+        .serial_number(100)
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=90))
+        .sign(ca_key, hashes.SHA256())
+    )
+    revoked_leaf = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "revoked")]))
+        .issuer_name(ca_name)
+        .public_key(leaf_key.public_key())
+        .serial_number(200)
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=90))
+        .sign(ca_key, hashes.SHA256())
+    )
+    revoked_entry = (
+        x509.RevokedCertificateBuilder()
+        .serial_number(200)
+        .revocation_date(now - timedelta(hours=1))
+        .build()
+    )
+    crl = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(ca_name)
+        .last_update(now - timedelta(hours=1))
+        .next_update(now + timedelta(days=7))
+        .add_revoked_certificate(revoked_entry)
+        .sign(ca_key, hashes.SHA256())
+    )
+    crl_path = tmp_path / "ca.crl"
+    crl_path.write_bytes(crl.public_bytes(serialization.Encoding.PEM))
+
+    # Network fetch must never be called when crl_files is provided.
+    monkeypatch.setattr(
+        revocation,
+        "fetch",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("network call")),
+    )
+    status_good, detail_good = revocation.check_revocation(
+        good_leaf, issuer=ca_cert, crl_files=[str(crl_path)]
+    )
+    assert status_good == RevocationStatus.GOOD
+    assert detail_good == "via local CRL"
+
+    status_rev, detail_rev = revocation.check_revocation(
+        revoked_leaf, issuer=ca_cert, crl_files=[str(crl_path)]
+    )
+    assert status_rev == RevocationStatus.REVOKED
+    assert detail_rev and "via local CRL" in detail_rev

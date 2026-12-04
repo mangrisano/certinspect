@@ -303,6 +303,12 @@ def _starttls_imap(sock: socket.socket, reply: Callable[[], _Readable]) -> None:
 
 
 _POSTGRES_SSL_REQUEST = b"\x00\x00\x00\x08\x04\xd2\x16\x2f"
+# MySQL/MariaDB Protocol::SSLRequest (32-byte payload, seq=1, CLIENT_PROTOCOL_41|CLIENT_SSL).
+_MYSQL_SSL_REQUEST = b"\x20\x00\x00\x01\x00\x0a\x00\x00\x00\x00\x00\x01\x2d" + (
+    b"\x00" * 23
+)
+_MYSQL_CLIENT_SSL = 0x0800
+_MAX_MYSQL_HANDSHAKE_BYTES = 65536
 # BER-encoded LDAPv3 ExtendedRequest (messageID=1, OID 1.3.6.1.4.1.1466.20037).
 _LDAP_STARTTLS_REQUEST = b"\x30\x1d\x02\x01\x01\x77\x18\x80\x161.3.6.1.4.1.1466.20037"
 _MAX_LDAP_RESPONSE_BYTES = 65536
@@ -390,6 +396,30 @@ def _starttls_ldap(sock: socket.socket, reply: Callable[[], _Readable]) -> None:
         raise ValueError(f"LDAP StartTLS rejected (resultCode={result_code})")
 
 
+def _starttls_mysql(sock: socket.socket, reply: Callable[[], _Readable]) -> None:
+    reader = reply()
+    header = _read_exact(reader, 4)
+    payload_len = int.from_bytes(header[:3], "little")
+    if payload_len == 0 or payload_len > _MAX_MYSQL_HANDSHAKE_BYTES:
+        raise ValueError(f"invalid MySQL handshake length: {payload_len}")
+    payload = _read_exact(reader, payload_len)
+    proto_ver = payload[0]
+    if proto_ver == 0xFF:
+        raise ValueError("MySQL server returned an error packet")
+    if proto_ver != 0x0A:
+        raise ValueError(f"unsupported MySQL protocol version: {proto_ver}")
+    nul = payload.find(b"\x00", 1)
+    if nul == -1:
+        raise ValueError("malformed MySQL handshake greeting")
+    cap_offset = nul + 1 + 4 + 8 + 1
+    if cap_offset + 2 > len(payload):
+        raise ValueError("truncated MySQL handshake greeting")
+    cap_flags_1 = int.from_bytes(payload[cap_offset : cap_offset + 2], "little")
+    if not (cap_flags_1 & _MYSQL_CLIENT_SSL):
+        raise ValueError("MySQL server does not advertise SSL support")
+    sock.sendall(_MYSQL_SSL_REQUEST)
+
+
 @dataclass(frozen=True)
 class _StartTlsProtocol:
     default_port: int
@@ -403,6 +433,7 @@ _STARTTLS_PROTOCOLS: dict[str, _StartTlsProtocol] = {
     "ftp": _StartTlsProtocol(21, _starttls_ftp),
     "postgres": _StartTlsProtocol(5432, _starttls_postgres),
     "ldap": _StartTlsProtocol(389, _starttls_ldap),
+    "mysql": _StartTlsProtocol(3306, _starttls_mysql),
 }
 
 # Standard plaintext ports for the STARTTLS-capable protocols, used as the

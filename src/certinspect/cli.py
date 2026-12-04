@@ -22,7 +22,13 @@ from urllib.parse import urlsplit
 from certinspect import httpfetch
 from certinspect.args import build_parser
 from certinspect.completion import bash_completion_script, zsh_completion_script
-from certinspect.config import DEFAULT_CONFIG_PATH, exclusive_groups, load_config
+from certinspect.config import (
+    DEFAULT_CONFIG_PATH,
+    InventoryTarget,
+    exclusive_groups,
+    load_config,
+    load_inventory,
+)
 from certinspect.discover import (
     DiscoveredCert,
     discover_certificates,
@@ -48,7 +54,7 @@ from certinspect.models import CertificateInfo, InspectionResult
 from certinspect.parser import POLICY_PROFILES
 from certinspect.render import OutputOptions, render
 from certinspect.revocation import check_revocation, complete_chain
-from certinspect.server import parse_listen_address, serve_metrics
+from certinspect.server import emit_server_log, parse_listen_address, serve_metrics
 from certinspect.state import update_state
 
 
@@ -286,6 +292,8 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         parser.error("--critical-days must be less than or equal to --days.")
     if (args.cafile or args.capath) and not args.verify:
         parser.error("--cafile/--capath cannot be combined with --no-verify.")
+    if args.crl_file and not args.verify:
+        parser.error("--crl-file cannot be combined with --no-verify.")
     if args.servername and args.file:
         parser.error("--servername applies to host targets, not --file.")
     if args.alpn is not None:
@@ -320,6 +328,8 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         parser.error("--include-root requires --export-chain.")
     if args.discover and args.file:
         parser.error("--discover applies to host targets, not --file.")
+    if args.inventory and args.file:
+        parser.error("--inventory applies to host targets, not --file.")
     if args.discover_only and not args.discover:
         parser.error("--discover-only requires --discover.")
     if args.expect_issuer and not args.discover_only:
@@ -390,11 +400,11 @@ def _completion_script(parser: argparse.ArgumentParser, shell: str) -> str:
 
 def _collect_targets(
     args: argparse.Namespace, parser: argparse.ArgumentParser
-) -> tuple[list[str], list[str], list[str]]:
-    """Return ``(host_targets, file_targets, discovered_targets)``.
+) -> tuple[list[str], list[str], list[str], list[InventoryTarget]]:
+    """Return ``(host_targets, file_targets, discovered_targets, inventory_targets)``.
 
     Rejects an empty or inconsistent target set via ``parser.error``; an
-    unreadable --input file aborts with exit code 1.
+    unreadable --input or invalid --inventory file aborts with exit code 1.
     """
     extra_targets = []
     if args.input:
@@ -404,6 +414,13 @@ def _collect_targets(
         try:
             extra_targets = _read_targets(args.input)
         except OSError as err:
+            print(f"error: {err}", file=sys.stderr)
+            sys.exit(1)
+    inventory_targets: list[InventoryTarget] = []
+    if args.inventory:
+        try:
+            inventory_targets = load_inventory(args.inventory)
+        except ValueError as err:
             print(f"error: {err}", file=sys.stderr)
             sys.exit(1)
     discovered_targets: list[str] = []
@@ -419,18 +436,19 @@ def _collect_targets(
 
     host_targets = [*args.target, *extra_targets, *discovered_targets]
     file_targets = args.file or []
+    total_hosts = len(host_targets) + len(inventory_targets)
 
-    if file_targets and host_targets:
+    if file_targets and total_hosts:
         parser.error("--file cannot be combined with host targets.")
-    if not host_targets and not file_targets:
+    if not total_hosts and not file_targets:
         parser.error("There is no target or no file to inspect.")
     if file_targets.count("-") > 1:
         parser.error("--file '-' (standard input) may be given at most once.")
-    if args.export and len(host_targets) + len(file_targets) > 1:
+    if args.export and total_hosts + len(file_targets) > 1:
         parser.error("--export saves a single certificate; give one target.")
     if args.export_chain and len(file_targets) > 1:
         parser.error("--export-chain saves a single chain; give one --file.")
-    return host_targets, file_targets, discovered_targets
+    return host_targets, file_targets, discovered_targets, inventory_targets
 
 
 def _default_port(args: argparse.Namespace) -> int:
@@ -486,12 +504,51 @@ def _resolve_file_password(args: argparse.Namespace) -> bytes | None:
     return secret.encode("utf-8")
 
 
+def _expand_inventory_items(
+    inventory_targets: list[InventoryTarget],
+    default_port: int,
+    opts: InspectOptions,
+    all_ips: bool,
+) -> tuple[list[tuple[bool, str, int, str, InspectOptions]], list[tuple[str, str]]]:
+    """Build host work items from ``--inventory`` entries with per-target options."""
+    items: list[tuple[bool, str, int, str, InspectOptions]] = []
+    resolve_errors: list[tuple[str, str]] = []
+    for entry in inventory_targets:
+        entry_opts = replace(opts, **entry.overrides) if entry.overrides else opts
+        entry_default_port = entry.port
+        if entry_default_port is None:
+            if entry_opts.starttls and default_port == 443:
+                entry_default_port = STARTTLS_PORTS[entry_opts.starttls]
+            else:
+                entry_default_port = default_port
+        try:
+            target, port = _split_target(entry.target, entry_default_port)
+        except ValueError as err:
+            resolve_errors.append((entry.label or entry.target, str(err)))
+            continue
+        base_label = entry.label or _target_label(target, port, entry_default_port)
+        if not all_ips:
+            items.append((False, target, port, base_label, entry_opts))
+            continue
+        try:
+            ips = resolve_host_ips(target, port, family=entry_opts.connection.ip_family)
+        except OSError as err:
+            resolve_errors.append((base_label, str(err)))
+            continue
+        sni = entry_opts.servername or target
+        ip_opts = replace(entry_opts, servername=sni)
+        for ip in ips:
+            items.append((False, ip, port, f"{base_label} [{ip}]", ip_opts))
+    return items, resolve_errors
+
+
 def _inspect_all(
     args: argparse.Namespace,
     host_targets: list[str],
     file_targets: list[str],
     *,
     password: bytes | None = None,
+    inventory_targets: list[InventoryTarget] | None = None,
 ) -> tuple[list[InspectionResult], list[tuple[str | None, str]], list[int]]:
     """Inspect every target, returning ``(results, errors, codes)``.
 
@@ -512,6 +569,12 @@ def _inspect_all(
         host_targets, default_port, opts, args.all_ips
     )
     work_items.extend(host_items)
+    if inventory_targets:
+        inv_items, inv_errors = _expand_inventory_items(
+            inventory_targets, default_port, opts, args.all_ips
+        )
+        work_items.extend(inv_items)
+        resolve_errors.extend(inv_errors)
 
     def _run(
         item: tuple[bool, str, int, str, InspectOptions],
@@ -567,43 +630,93 @@ def main() -> None:
         code = _run_discover_only(args)
         sys.exit(0 if args.exit_zero else code)
 
-    host_targets, file_targets, discovered_targets = _collect_targets(args, parser)
+    host_targets, file_targets, discovered_targets, inventory_targets = (
+        _collect_targets(args, parser)
+    )
     password = _resolve_file_password(args)
     if args.serve_metrics:
         targets_lock = threading.Lock()
         current_hosts = list(host_targets)
+        current_inventory = list(inventory_targets)
         static_prefix = list(args.target)
 
         def _reload_targets() -> None:
-            if not args.input:
-                return
-            try:
-                reloaded = _read_targets(args.input)
-            except OSError as err:
-                print(
-                    f"error: failed to reload targets from {args.input}: {err}",
-                    file=sys.stderr,
-                )
-                return
-            new_hosts = [*static_prefix, *reloaded, *discovered_targets]
-            if not new_hosts and not file_targets:
-                print(
-                    f"warning: {args.input} yielded no targets; keeping previous list",
-                    file=sys.stderr,
-                )
-                return
-            with targets_lock:
-                current_hosts[:] = new_hosts
-            print(
-                f"reloaded {len(new_hosts)} target(s) from {args.input}",
-                file=sys.stderr,
-            )
+            if args.input:
+                try:
+                    reloaded = _read_targets(args.input)
+                except OSError as err:
+                    emit_server_log(
+                        args.log_format,
+                        "error",
+                        "reload_failed",
+                        f"error: failed to reload targets from {args.input}: {err}",
+                        source=args.input,
+                        error=str(err),
+                    )
+                else:
+                    new_hosts = [*static_prefix, *reloaded, *discovered_targets]
+                    if not new_hosts and not current_inventory and not file_targets:
+                        emit_server_log(
+                            args.log_format,
+                            "warning",
+                            "reload_empty",
+                            f"warning: {args.input} yielded no targets; keeping previous list",
+                            source=args.input,
+                        )
+                    else:
+                        with targets_lock:
+                            current_hosts[:] = new_hosts
+                        emit_server_log(
+                            args.log_format,
+                            "info",
+                            "targets_reloaded",
+                            f"reloaded {len(new_hosts)} target(s) from {args.input}",
+                            source=args.input,
+                            count=len(new_hosts),
+                        )
+            if args.inventory:
+                try:
+                    reloaded_inv = load_inventory(args.inventory)
+                except ValueError as err:
+                    emit_server_log(
+                        args.log_format,
+                        "error",
+                        "reload_failed",
+                        f"error: failed to reload inventory {args.inventory}: {err}",
+                        source=args.inventory,
+                        error=str(err),
+                    )
+                else:
+                    if not reloaded_inv and not current_hosts and not file_targets:
+                        emit_server_log(
+                            args.log_format,
+                            "warning",
+                            "reload_empty",
+                            f"warning: {args.inventory} yielded no targets; keeping previous list",
+                            source=args.inventory,
+                        )
+                    else:
+                        with targets_lock:
+                            current_inventory[:] = reloaded_inv
+                        emit_server_log(
+                            args.log_format,
+                            "info",
+                            "inventory_reloaded",
+                            f"reloaded {len(reloaded_inv)} inventory target(s) from {args.inventory}",
+                            source=args.inventory,
+                            count=len(reloaded_inv),
+                        )
 
         def _collect() -> str:
             with targets_lock:
                 hosts_snapshot = list(current_hosts)
+                inv_snapshot = list(current_inventory)
             res, errs, _ = _inspect_all(
-                args, hosts_snapshot, file_targets, password=password
+                args,
+                hosts_snapshot,
+                file_targets,
+                password=password,
+                inventory_targets=inv_snapshot,
             )
             return format_prometheus(res, errs, warn_days=args.days) + "\n"
 
@@ -613,16 +726,25 @@ def main() -> None:
                 _collect,
                 interval=args.interval,
                 on_reload=_reload_targets,
+                log_format=args.log_format,
             )
         except OSError as err:
-            print(
-                f"error: --serve-metrics {args.serve_metrics}: {err}", file=sys.stderr
+            emit_server_log(
+                args.log_format,
+                "error",
+                "server_error",
+                f"error: --serve-metrics {args.serve_metrics}: {err}",
+                error=str(err),
             )
             sys.exit(1)
         sys.exit(0)
 
     results, errors, codes = _inspect_all(
-        args, host_targets, file_targets, password=password
+        args,
+        host_targets,
+        file_targets,
+        password=password,
+        inventory_targets=inventory_targets,
     )
 
     changed_targets = None

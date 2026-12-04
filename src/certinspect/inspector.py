@@ -174,6 +174,7 @@ class InspectOptions:
     starttls: str | None = None
     cafile: str | None = None
     capath: str | None = None
+    crl_file: list[str] | None = None
     servername: str | None = None
     expect_san: list[str] | None = None
     not_after_max: int | None = None
@@ -411,10 +412,16 @@ def _check_revocation(
     verified: list,
     timeout: float,
     backend: InspectionBackend,
+    crl_files: list[str] | None = None,
 ) -> ExitCode | None:
-    """Query OCSP/CRL and record ``revocation_status``/``revocation_detail``."""
+    """Query OCSP/CRL (or local CRL files) and record revocation status."""
     issuer = verified[1] if len(verified) > 1 else None
-    status, detail = backend.check_revocation(cert, timeout, issuer=issuer)
+    if crl_files:
+        status, detail = backend.check_revocation(
+            cert, timeout, issuer=issuer, crl_files=crl_files
+        )
+    else:
+        status, detail = backend.check_revocation(cert, timeout, issuer=issuer)
     info["revocation_status"] = status
     info["revocation_detail"] = detail
     if status == RevocationStatus.REVOKED:
@@ -504,8 +511,17 @@ def inspect_target(
         info, target, port, cert, conn, opts, file_bundle, inline_verify, backend
     )
     codes.append(override)
-    if opts.verify and target:
-        codes.append(_check_revocation(info, cert, chain_certs, opts.timeout, backend))
+    if opts.verify and (target or opts.crl_file):
+        codes.append(
+            _check_revocation(
+                info,
+                cert,
+                chain_certs,
+                opts.timeout,
+                backend,
+                crl_files=opts.crl_file,
+            )
+        )
 
     if not chain_certs:
         if conn:

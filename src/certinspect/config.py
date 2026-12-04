@@ -7,8 +7,13 @@ rather than silently ignored or crashing at runtime.
 """
 
 import argparse
+import math
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+from certinspect.fetch import STARTTLS_PORTS
 
 # Default location for --config, checked only when the flag is not given.
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "certinspect" / "config.toml"
@@ -120,3 +125,166 @@ def load_config(path: str, parser: argparse.ArgumentParser) -> dict:
                 f"{', '.join(present)}"
             )
     return data
+
+
+_INVENTORY_STR_KEYS = frozenset(
+    {
+        "starttls",
+        "servername",
+        "cafile",
+        "capath",
+        "pin",
+        "client_cert",
+        "client_key",
+        "proxy",
+        "min_tls_version",
+    }
+)
+_INVENTORY_BOOL_KEYS = frozenset(
+    {
+        "verify",
+        "no_proxy",
+        "ipv4",
+        "ipv6",
+        "fail_weak",
+        "require_sct",
+        "require_must_staple",
+        "require_revocation_check",
+        "check_legacy_tls",
+        "cab_forum",
+    }
+)
+_INVENTORY_INT_KEYS = frozenset(
+    {"days", "critical_days", "retries", "min_key_size", "not_after_max"}
+)
+_INVENTORY_FLOAT_KEYS = frozenset({"timeout", "connect_timeout", "read_timeout"})
+_INVENTORY_LIST_KEYS = frozenset({"expect_san", "crl_file"})
+_INVENTORY_ALLOWED_KEYS = (
+    {"target", "label", "port", "alpn"}
+    | _INVENTORY_STR_KEYS
+    | _INVENTORY_BOOL_KEYS
+    | _INVENTORY_INT_KEYS
+    | _INVENTORY_FLOAT_KEYS
+    | _INVENTORY_LIST_KEYS
+)
+_TLS_VERSIONS = frozenset({"TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"})
+
+
+@dataclass(frozen=True)
+class InventoryTarget:
+    """One host target entry from a ``--inventory`` TOML file."""
+
+    target: str
+    port: int | None = None
+    label: str | None = None
+    overrides: dict[str, Any] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.overrides is None:
+            object.__setattr__(self, "overrides", {})
+
+
+def load_inventory(path: str) -> list[InventoryTarget]:
+    """Read and validate a ``--inventory`` TOML file (``[[targets]]`` entries)."""
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except OSError as err:
+        raise ValueError(f"could not read inventory file {path}: {err}") from err
+    except tomllib.TOMLDecodeError as err:
+        raise ValueError(f"could not parse inventory file {path}: {err}") from err
+
+    raw_targets = data.get("targets") if isinstance(data, dict) else None
+    if not isinstance(raw_targets, list):
+        raise ValueError(
+            f"inventory file {path} must define a [[targets]] array of tables"
+        )
+
+    entries: list[InventoryTarget] = []
+    for idx, item in enumerate(raw_targets):
+        ctx = f"inventory {path} targets[{idx}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{ctx} must be a table")
+        unknown = sorted(set(item) - _INVENTORY_ALLOWED_KEYS)
+        if unknown:
+            raise ValueError(f"{ctx} sets unknown key(s): {', '.join(unknown)}")
+        target = item.get("target")
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError(f"{ctx} must set a non-empty 'target' string")
+        label = item.get("label")
+        if label is not None and (not isinstance(label, str) or not label.strip()):
+            raise ValueError(f"{ctx} 'label' must be a non-empty string")
+        port = item.get("port")
+        if port is not None:
+            if (
+                isinstance(port, bool)
+                or not isinstance(port, int)
+                or not (1 <= port <= 65535)
+            ):
+                raise ValueError(f"{ctx} 'port' must be an integer between 1 and 65535")
+
+        overrides: dict[str, Any] = {}
+        for key, value in item.items():
+            if key in ("target", "label", "port"):
+                continue
+            if key == "alpn":
+                if isinstance(value, str):
+                    parts = [p.strip() for p in value.split(",")]
+                elif isinstance(value, list) and all(isinstance(p, str) for p in value):
+                    parts = [p.strip() for p in value]
+                else:
+                    raise ValueError(
+                        f"{ctx} 'alpn' must be a string or list of strings"
+                    )
+                if not parts or any(not p for p in parts):
+                    raise ValueError(
+                        f"{ctx} 'alpn' must contain non-empty protocol names"
+                    )
+                overrides["alpn"] = tuple(parts)
+                continue
+            if key in _INVENTORY_STR_KEYS:
+                if not isinstance(value, str):
+                    raise ValueError(f"{ctx} {key!r} must be a string")
+                if key == "starttls" and value not in STARTTLS_PORTS:
+                    raise ValueError(
+                        f"{ctx} 'starttls' must be one of: {', '.join(STARTTLS_PORTS)}"
+                    )
+                if key == "min_tls_version" and value not in _TLS_VERSIONS:
+                    raise ValueError(
+                        f"{ctx} 'min_tls_version' must be one of: "
+                        f"{', '.join(sorted(_TLS_VERSIONS))}"
+                    )
+                overrides[key] = value
+            elif key in _INVENTORY_BOOL_KEYS:
+                if not isinstance(value, bool):
+                    raise ValueError(f"{ctx} {key!r} must be a bool")
+                overrides[key] = value
+            elif key in _INVENTORY_INT_KEYS:
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError(f"{ctx} {key!r} must be an integer")
+                overrides[key] = value
+            elif key in _INVENTORY_FLOAT_KEYS:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or value <= 0
+                ):
+                    raise ValueError(f"{ctx} {key!r} must be a positive finite number")
+                overrides[key] = float(value)
+            elif key in _INVENTORY_LIST_KEYS:
+                if not isinstance(value, list) or not all(
+                    isinstance(x, str) for x in value
+                ):
+                    raise ValueError(f"{ctx} {key!r} must be a list of strings")
+                overrides[key] = list(value)
+
+        entries.append(
+            InventoryTarget(
+                target=target.strip(),
+                port=port,
+                label=label.strip() if isinstance(label, str) else None,
+                overrides=overrides,
+            )
+        )
+    return entries

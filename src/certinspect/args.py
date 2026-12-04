@@ -221,6 +221,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--crl-file",
+        action="append",
+        metavar="PATH",
+        dest="crl_file",
+        help=(
+            "Check revocation offline against one or more local PEM/DER CRL "
+            "files instead of querying network OCSP/CRL endpoints (repeatable; "
+            "incompatible with --no-verify)."
+        ),
+    )
+    parser.add_argument(
         "--chain",
         action="store_true",
         help=(
@@ -328,6 +339,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Read additional targets from a file (one per line, '#' comments "
             "allowed); use '-' to read from standard input."
+        ),
+    )
+    parser.add_argument(
+        "--inventory",
+        metavar="PATH",
+        help=(
+            "Read heterogeneous host targets with per-target options from a "
+            "TOML file ([[targets]] entries). Reloaded on SIGHUP with "
+            "--serve-metrics."
         ),
     )
     parser.add_argument(
@@ -542,7 +562,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Upgrade a plaintext connection to TLS before inspecting (host "
             "targets only). When --port is left at its default, the protocol's "
             "standard port is used (smtp=587, imap=143, pop3=110, ftp=21, "
-            "postgres=5432, ldap=389)."
+            "postgres=5432, ldap=389, mysql=3306)."
         ),
     )
     parser.add_argument(
@@ -581,6 +601,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=300.0,
         metavar="SECONDS",
         help=("Refresh interval in seconds for --serve-metrics (default: 300)."),
+    )
+    parser.add_argument(
+        "--log-format",
+        choices=("text", "json"),
+        default="text",
+        dest="log_format",
+        help="Log format on stderr for --serve-metrics (default: text).",
     )
     parser.add_argument(
         "--concurrency",

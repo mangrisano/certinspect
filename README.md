@@ -57,7 +57,7 @@ $ echo $?   # 0 = healthy, 3 = expiring, 4 = expired, 6 = untrusted/revoked, ...
 - **Deep X.509 & TLS checks** — validity, expiry, SANs, SHA-256 fingerprint, key type/size, weak-crypto warnings, negotiated TLS version/cipher/ALPN, legacy TLS probing (`--check-legacy-tls`), CT SCTs, OCSP Must-Staple.
 - **Trust & revocation on by default** — verifies against the system trust store or private PKI (`--cafile`/`--capath`), checks OCSP/CRL revocation, diagnoses broken chains, warns on expiring intermediates, and validates local PEM/DER/PKCS#12 files offline (`--file`).
 - **Policy enforcement** — opt-in checks (`--cab-forum`, `--not-after-max`, `--min-key-size`, `--fail-weak`, `--min-tls-version`, `--require-sct`, `--require-must-staple`, `--require-revocation-check`) or one-flag bundles (`--profile lenient|standard|strict`).
-- **Built for fleets & automation** — parallel batching (`--input`, `--concurrency`), all-IP backend inspection (`--all-ips`, `--servername`), mTLS (`--client-cert`/`--client-key`), HTTP CONNECT proxy (`--proxy`, `HTTPS_PROXY`/`NO_PROXY`), STARTTLS (`smtp`, `imap`, `pop3`, `ftp`, `postgres`, `ldap`), and CT discovery (`--discover`).
+- **Built for fleets & automation** — parallel batching (`--input`, `--inventory` per-target TOML, `--concurrency`), all-IP backend inspection (`--all-ips`, `--servername`), mTLS (`--client-cert`/`--client-key`), offline CRL revocation (`--crl-file`), HTTP CONNECT proxy (`--proxy`, `HTTPS_PROXY`/`NO_PROXY`), STARTTLS (`smtp`, `imap`, `pop3`, `ftp`, `postgres`, `ldap`, `mysql`), and CT discovery (`--discover`).
 - **Every output format you need** — plain text, JSON (`--json`, schema v2/v1), CSV, Markdown, SARIF, single-field TSV (`--field`), Nagios/Icinga, Prometheus textfile, and a built-in Prometheus HTTP exporter (`--serve-metrics`).
 
 ## Quick start
@@ -146,8 +146,9 @@ certinspect internal.corp --cafile /etc/ssl/corp-ca.pem --chain
 ### STARTTLS, ALPN, policy & CT discovery
 
 ```bash
-# STARTTLS (smtp=587, imap=143, pop3=110, ftp=21, postgres=5432, ldap=389)
+# STARTTLS (smtp=587, imap=143, pop3=110, ftp=21, postgres=5432, ldap=389, mysql=3306)
 certinspect db.internal --starttls postgres
+certinspect mysql.internal --starttls mysql
 certinspect ldap.internal --starttls ldap
 certinspect smtp.example.com --starttls smtp
 
@@ -195,8 +196,10 @@ Emitted metrics per target:
 Run `certinspect` as a long-lived HTTP exporter without cron or `node_exporter`:
 
 ```bash
-certinspect --input hosts.txt --concurrency 10 --serve-metrics 0.0.0.0:9117 --interval 300
+certinspect --inventory inventory.toml --concurrency 10 --serve-metrics 0.0.0.0:9117 --interval 300 --log-format json
 ```
+
+Ready-to-use manifests are included in [`deploy/`](https://github.com/mangrisano/certinspect/tree/main/deploy) (Kubernetes `Deployment`/`Service`/`ServiceMonitor` using `ghcr.io/mangrisano/certinspect` and a hardened `systemd` unit).
 
 - **Bind address**: `9117` or `:9117` binds `127.0.0.1` by default; pass `0.0.0.0:9117` explicitly in Docker/Kubernetes. IPv6 uses brackets (`[::1]:9117`).
 - **Endpoints** (`GET` and `HEAD`): `/metrics` (with `gzip` when `Accept-Encoding: gzip` is sent), `/healthz` (liveness, `200`), `/readyz` (readiness: `503` until initial collection succeeds, then `200`), and `/`.

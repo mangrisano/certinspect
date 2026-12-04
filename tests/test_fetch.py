@@ -73,6 +73,18 @@ class _FakeSocket:
             b"\x30\x0c\x02\x01\x01\x78\x07\x0a\x01\x00\x04\x00\x04\x00",
             b"1.3.6.1.4.1.1466.20037",
         ),
+        (
+            "mysql",
+            # MySQL v10 greeting advertising CLIENT_SSL (0x0800) in cap_flags_1
+            (lambda body: len(body).to_bytes(3, "little") + b"\x00" + body)(
+                b"\x0a8.0.36\x00"
+                + b"\x01\x00\x00\x00"
+                + b"12345678"
+                + b"\x00"
+                + b"\x00\x08"
+            ),
+            b"\x20\x00\x00\x01\x00\x0a\x00\x00",
+        ),
     ],
 )
 def test_negotiate_starttls_success(protocol, script, command):
@@ -88,6 +100,19 @@ def test_negotiate_starttls_postgres_and_ldap_rejections():
 
     assert STARTTLS_PORTS["postgres"] == 5432
     assert STARTTLS_PORTS["ldap"] == 389
+    assert STARTTLS_PORTS["mysql"] == 3306
+
+    # MySQL greeting without CLIENT_SSL flag
+    no_ssl_body = (
+        b"\x0a8.0.36\x00" + b"\x01\x00\x00\x00" + b"12345678" + b"\x00" + b"\x00\x00"
+    )
+    no_ssl_pkt = len(no_ssl_body).to_bytes(3, "little") + b"\x00" + no_ssl_body
+    with pytest.raises(ValueError, match="does not advertise SSL"):
+        _negotiate_starttls(_FakeSocket(no_ssl_pkt), "mysql")
+    # MySQL error packet (0xFF)
+    err_pkt = b"\x03\x00\x00\x00\xff\x15\x04"
+    with pytest.raises(ValueError, match="error packet"):
+        _negotiate_starttls(_FakeSocket(err_pkt), "mysql")
 
     with pytest.raises(ValueError, match="refused SSL"):
         _negotiate_starttls(_FakeSocket(b"N"), "postgres")

@@ -8,6 +8,7 @@ Prometheus scrapes never block on live TLS handshakes.
 
 import gzip
 import http.server
+import json
 import queue
 import signal
 import socket
@@ -15,10 +16,34 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 
 _PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 _CLIENT_SOCKET_TIMEOUT_SECONDS = 10.0
 _MAX_CONCURRENT_REQUESTS = 64
+
+
+def emit_server_log(
+    log_format: str,
+    level: str,
+    event: str,
+    message: str,
+    **fields: object,
+) -> None:
+    """Write a server operational log line to stderr in text or JSON format."""
+    if log_format == "json":
+        record: dict[str, object] = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "level": level,
+            "event": event,
+            "message": message,
+            **fields,
+        }
+        print(json.dumps(record, ensure_ascii=False), file=sys.stderr)
+        return
+    print(message, file=sys.stderr)
+
+
 _LANDING_PAGE = (
     b"<!doctype html><title>certinspect exporter</title>"
     b"<h1>certinspect metrics exporter</h1>"
@@ -65,9 +90,16 @@ def parse_listen_address(spec: str) -> tuple[str, int]:
 class MetricsCache:
     """Thread-safe TTL cache with stale-while-revalidate and self-observability."""
 
-    def __init__(self, collect: Callable[[], str], interval: float) -> None:
+    def __init__(
+        self,
+        collect: Callable[[], str],
+        interval: float,
+        *,
+        log_format: str = "text",
+    ) -> None:
         self._collect = collect
         self._interval = interval
+        self._log_format = log_format
         self._state_lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._payload: str | None = None
@@ -95,9 +127,13 @@ class MetricsCache:
                 self._errors_total += 1
                 self._cached_plain = None
                 self._cached_gzip = None
-            print(
+            emit_server_log(
+                self._log_format,
+                "error",
+                "metrics_collection_failed",
                 f"error: metrics collection failed ({duration:.3f}s): {err}",
-                file=sys.stderr,
+                duration_seconds=round(duration, 6),
+                error=str(err),
             )
             if raise_on_error:
                 raise
@@ -267,10 +303,12 @@ def create_metrics_server(
     listen: str,
     collect: Callable[[], str],
     interval: float = 300.0,
+    *,
+    log_format: str = "text",
 ) -> _MetricsHTTPServer:
     """Create (without starting) a ``ThreadingHTTPServer`` serving ``/metrics``."""
     host, port = parse_listen_address(listen)
-    cache = MetricsCache(collect, interval)
+    cache = MetricsCache(collect, interval, log_format=log_format)
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         def setup(self) -> None:
@@ -383,20 +421,28 @@ def serve_metrics(
     collect: Callable[[], str],
     interval: float = 300.0,
     on_reload: Callable[[], None] | None = None,
+    *,
+    log_format: str = "text",
 ) -> None:
     """Start the Prometheus HTTP exporter and block until SIGINT/SIGTERM.
 
     On POSIX platforms, ``SIGHUP`` invokes ``on_reload`` (if provided) and
     triggers an immediate background refresh without restarting the server.
     """
-    server = create_metrics_server(listen, collect, interval=interval)
+    server = create_metrics_server(
+        listen, collect, interval=interval, log_format=log_format
+    )
     host, port = server.server_address[:2]
     host_str = host.decode("ascii", "replace") if isinstance(host, bytes) else host
     display_host = f"[{host_str}]" if ":" in host_str else host_str
-    print(
+    emit_server_log(
+        log_format,
+        "info",
+        "server_started",
         f"certinspect metrics server listening on http://{display_host}:{port}/metrics "
         f"(refresh interval: {interval:g}s)",
-        file=sys.stderr,
+        listen=f"{display_host}:{port}",
+        interval_seconds=interval,
     )
 
     cmd_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
@@ -427,7 +473,13 @@ def serve_metrics(
                     try:
                         on_reload()
                     except Exception as err:
-                        print(f"error: reload failed: {err}", file=sys.stderr)
+                        emit_server_log(
+                            log_format,
+                            "error",
+                            "reload_failed",
+                            f"error: reload failed: {err}",
+                            error=str(err),
+                        )
                 server.metrics_cache.refresh()
 
     refresher = threading.Thread(

@@ -8,6 +8,7 @@ against the certificate's issuer. The
 HTTP transport is the SSRF-guarded client in :mod:`certinspect.httpfetch`.
 """
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import cast, get_args
 
@@ -394,6 +395,65 @@ def _crl_is_partial(crl: x509.CertificateRevocationList) -> bool:
     return False
 
 
+def _check_crl_bytes(
+    cert: x509.Certificate,
+    issuer: x509.Certificate,
+    raw: bytes,
+    *,
+    source: str,
+) -> tuple[RevocationStatus, str | None]:
+    crl = _load_crl(raw)
+    if crl is None:
+        return RevocationStatus.UNAVAILABLE, None
+    try:
+        _authenticate_crl(crl, cert, issuer)
+        partial = _crl_is_partial(crl)
+    except (_UnusableRevocationData, TypeError, ValueError):
+        return RevocationStatus.UNAVAILABLE, None
+
+    revoked = crl.get_revoked_certificate_by_serial_number(cert.serial_number)
+    if revoked is not None:
+        when = getattr(revoked, "revocation_date_utc", None)
+        detail = f"revoked at {when}" if when else "revoked"
+        return RevocationStatus.REVOKED, f"{detail} ({source})"
+    if partial:
+        return RevocationStatus.UNAVAILABLE, None
+    try:
+        _require_fresh_crl(crl)
+    except _UnusableRevocationData as err:
+        return RevocationStatus.UNAVAILABLE, str(err)
+    return RevocationStatus.GOOD, source
+
+
+def _check_crl_files(
+    cert: x509.Certificate,
+    issuer: x509.Certificate | None,
+    crl_files: Sequence[str],
+) -> tuple[RevocationStatus, str | None]:
+    """Check revocation strictly against local PEM/DER CRL files (air-gapped)."""
+    if issuer is None:
+        return (
+            RevocationStatus.UNAVAILABLE,
+            "local CRL cannot be verified without the issuer certificate",
+        )
+    last_detail: str | None = None
+    for path in crl_files:
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError as err:
+            last_detail = f"could not read CRL file {path}: {err}"
+            continue
+        status, detail = _check_crl_bytes(cert, issuer, raw, source="via local CRL")
+        if status != RevocationStatus.UNAVAILABLE:
+            return status, detail
+        if detail:
+            last_detail = detail
+    return RevocationStatus.UNAVAILABLE, (
+        last_detail or "no usable local CRL matched this certificate"
+    )
+
+
 def _check_crl(
     cert: x509.Certificate,
     issuer: x509.Certificate | None,
@@ -422,27 +482,11 @@ def _check_crl(
             raw = fetch(url, timeout=timeout)
         except (OSError, ValueError):
             continue
-        crl = _load_crl(raw)
-        if crl is None:
-            continue
-        try:
-            _authenticate_crl(crl, cert, issuer)
-            partial = _crl_is_partial(crl)
-        except (_UnusableRevocationData, TypeError, ValueError):
-            continue
-
-        revoked = crl.get_revoked_certificate_by_serial_number(cert.serial_number)
-        if revoked is not None:
-            when = getattr(revoked, "revocation_date_utc", None)
-            detail = f"revoked at {when}" if when else "revoked"
-            return RevocationStatus.REVOKED, f"{detail} (via CRL)"
-        if partial:
-            continue
-        try:
-            _require_fresh_crl(crl)
-        except _UnusableRevocationData as err:
-            return RevocationStatus.UNAVAILABLE, str(err)
-        return RevocationStatus.GOOD, "via CRL"
+        status, detail = _check_crl_bytes(cert, issuer, raw, source="via CRL")
+        if status != RevocationStatus.UNAVAILABLE:
+            return status, detail
+        if detail is not None:
+            return RevocationStatus.UNAVAILABLE, detail
 
     return RevocationStatus.UNAVAILABLE, "no usable CRL could be retrieved"
 
@@ -451,6 +495,8 @@ def check_revocation(
     cert: x509.Certificate,
     timeout: float = 5.0,
     issuer: x509.Certificate | None = None,
+    *,
+    crl_files: Sequence[str] | None = None,
 ) -> tuple[RevocationStatus, str | None]:
     """Check the certificate's revocation status via OCSP, then CRL.
 
@@ -462,18 +508,21 @@ def check_revocation(
     * UNAVAILABLE — neither OCSP nor CRL gave an answer (soft-fail,
       like a browser).
 
-    OCSP is tried first. When it soft-fails (no responder, issuer unavailable,
-    network or responder error) the certificate's CRL distribution points are
-    queried as a fallback. ``detail`` carries extra context (e.g. the
-    revocation time, or which source answered) when useful.
+    When ``crl_files`` is provided, only those local PEM/DER CRL files are
+    consulted (no network OCSP/CRL or AIA issuer fetches are performed),
+    supporting air-gapped environments.
 
-    When ``issuer`` is provided (e.g. from the verified TLS chain) it is used
-    directly; otherwise the issuer is downloaded via the AIA "CA Issuers" URL.
-    Either way an issuer that did not sign ``cert`` is discarded, since every
-    OCSP/CRL signature check is anchored on it.
+    Otherwise OCSP is tried first, with the certificate's CRL distribution
+    points queried as a fallback. When ``issuer`` is provided (e.g. from the
+    verified TLS chain) it is used directly; otherwise the issuer is downloaded
+    via the AIA "CA Issuers" URL. Either way an issuer that did not sign
+    ``cert`` is discarded, since every OCSP/CRL signature check is anchored on
+    it.
     """
     if issuer is not None and not _signed_by(cert, issuer):
         issuer = None
+    if crl_files:
+        return _check_crl_files(cert, issuer, crl_files)
     if issuer is None:
         issuer = _fetch_issuer(cert, timeout)
 
