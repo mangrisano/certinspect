@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-04
+
+### Added
+
+- Multi-arch (`linux/amd64`, `linux/arm64`) Docker image publishing to GHCR
+  (`ghcr.io/mangrisano/certinspect`) with provenance and SBOM in the release
+  workflow, plus ready-to-use deployment manifests in `deploy/` (Kubernetes
+  `Deployment`/`Service`/`ServiceMonitor` and hardened `systemd` unit).
+- `--inventory PATH` (TOML `[[targets]]`) for heterogeneous fleets with
+  per-target options (`port`, `starttls`, `servername`, `cafile`, `alpn`,
+  `days`, `label`, etc.), reloaded automatically on `SIGHUP` in
+  `--serve-metrics`.
+- STARTTLS support for MySQL/MariaDB (`--starttls mysql`, default port 3306).
+- `--log-format {text,json}` for structured JSON stderr logging in
+  `--serve-metrics`.
+- `--crl-file PATH` (repeatable) for air-gapped offline revocation checking
+  against local PEM/DER CRL files without network OCSP/CRL fetches.
+
 ## [2.8.1] - 2026-12-04
 
 ### Fixed
