@@ -87,6 +87,24 @@ def parse_listen_address(spec: str) -> tuple[str, int]:
     return host, port
 
 
+def _format_meta_metrics(
+    last_success_ts: float, last_duration: float, errors_total: int
+) -> str:
+    """Format exporter self-observability meta-metrics in Prometheus text format."""
+    lines = [
+        "# HELP certinspect_scrape_duration_seconds Duration of the last metrics collection in seconds.",
+        "# TYPE certinspect_scrape_duration_seconds gauge",
+        f"certinspect_scrape_duration_seconds {last_duration:.6f}",
+        "# HELP certinspect_last_success_timestamp_seconds Unix timestamp of the last successful metrics collection.",
+        "# TYPE certinspect_last_success_timestamp_seconds gauge",
+        f"certinspect_last_success_timestamp_seconds {last_success_ts:.3f}",
+        "# HELP certinspect_scrape_errors_total Total number of failed metrics collection attempts.",
+        "# TYPE certinspect_scrape_errors_total counter",
+        f"certinspect_scrape_errors_total {errors_total}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 class MetricsCache:
     """Thread-safe TTL cache with stale-while-revalidate and self-observability."""
 
@@ -153,22 +171,6 @@ class MetricsCache:
         with self._refresh_lock:
             return self._run_collect(raise_on_error=raise_on_error)
 
-    def _format_meta(
-        self, last_success_ts: float, last_duration: float, errors_total: int
-    ) -> str:
-        lines = [
-            "# HELP certinspect_scrape_duration_seconds Duration of the last metrics collection in seconds.",
-            "# TYPE certinspect_scrape_duration_seconds gauge",
-            f"certinspect_scrape_duration_seconds {last_duration:.6f}",
-            "# HELP certinspect_last_success_timestamp_seconds Unix timestamp of the last successful metrics collection.",
-            "# TYPE certinspect_last_success_timestamp_seconds gauge",
-            f"certinspect_last_success_timestamp_seconds {last_success_ts:.3f}",
-            "# HELP certinspect_scrape_errors_total Total number of failed metrics collection attempts.",
-            "# TYPE certinspect_scrape_errors_total counter",
-            f"certinspect_scrape_errors_total {errors_total}",
-        ]
-        return "\n".join(lines) + "\n"
-
     def _snapshot_bytes(self, *, compressed: bool = False) -> bytes:
         with self._state_lock:
             assert self._payload is not None
@@ -179,7 +181,7 @@ class MetricsCache:
                 text = (
                     self._payload
                     + sep
-                    + self._format_meta(
+                    + _format_meta_metrics(
                         self._last_success_ts, self._last_duration, self._errors_total
                     )
                 )

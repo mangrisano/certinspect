@@ -184,6 +184,86 @@ class InventoryTarget:
             object.__setattr__(self, "overrides", {})
 
 
+def _validate_inventory_override(ctx: str, key: str, value: Any) -> Any:
+    """Validate and normalize one per-target override from ``--inventory``."""
+    if key == "alpn":
+        if isinstance(value, str):
+            parts = [p.strip() for p in value.split(",")]
+        elif isinstance(value, list) and all(isinstance(p, str) for p in value):
+            parts = [p.strip() for p in value]
+        else:
+            raise ValueError(f"{ctx} 'alpn' must be a string or list of strings")
+        if not parts or any(not p for p in parts):
+            raise ValueError(f"{ctx} 'alpn' must contain non-empty protocol names")
+        return tuple(parts)
+    if key in _INVENTORY_STR_KEYS:
+        if not isinstance(value, str):
+            raise ValueError(f"{ctx} {key!r} must be a string")
+        if key == "starttls" and value not in STARTTLS_PORTS:
+            raise ValueError(
+                f"{ctx} 'starttls' must be one of: {', '.join(STARTTLS_PORTS)}"
+            )
+        if key == "min_tls_version" and value not in _TLS_VERSIONS:
+            raise ValueError(
+                f"{ctx} 'min_tls_version' must be one of: "
+                f"{', '.join(sorted(_TLS_VERSIONS))}"
+            )
+        return value
+    if key in _INVENTORY_BOOL_KEYS:
+        if not isinstance(value, bool):
+            raise ValueError(f"{ctx} {key!r} must be a bool")
+        return value
+    if key in _INVENTORY_INT_KEYS:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{ctx} {key!r} must be an integer")
+        return value
+    if key in _INVENTORY_FLOAT_KEYS:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError(f"{ctx} {key!r} must be a positive finite number")
+        return float(value)
+    if key in _INVENTORY_LIST_KEYS:
+        if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+            raise ValueError(f"{ctx} {key!r} must be a list of strings")
+        return list(value)
+    raise ValueError(f"{ctx} sets unknown key: {key!r}")
+
+
+def _parse_inventory_entry(ctx: str, item: object) -> InventoryTarget:
+    """Validate one ``[[targets]]`` table from a ``--inventory`` TOML file."""
+    if not isinstance(item, dict):
+        raise ValueError(f"{ctx} must be a table")
+    unknown = sorted(set(item) - _INVENTORY_ALLOWED_KEYS)
+    if unknown:
+        raise ValueError(f"{ctx} sets unknown key(s): {', '.join(unknown)}")
+    target = item.get("target")
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError(f"{ctx} must set a non-empty 'target' string")
+    label = item.get("label")
+    if label is not None and (not isinstance(label, str) or not label.strip()):
+        raise ValueError(f"{ctx} 'label' must be a non-empty string")
+    port = item.get("port")
+    if port is not None and (
+        isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535)
+    ):
+        raise ValueError(f"{ctx} 'port' must be an integer between 1 and 65535")
+    overrides = {
+        key: _validate_inventory_override(ctx, key, value)
+        for key, value in item.items()
+        if key not in ("target", "label", "port")
+    }
+    return InventoryTarget(
+        target=target.strip(),
+        port=port,
+        label=label.strip() if isinstance(label, str) else None,
+        overrides=overrides,
+    )
+
+
 def load_inventory(path: str) -> list[InventoryTarget]:
     """Read and validate a ``--inventory`` TOML file (``[[targets]]`` entries)."""
     try:
@@ -199,92 +279,7 @@ def load_inventory(path: str) -> list[InventoryTarget]:
         raise ValueError(
             f"inventory file {path} must define a [[targets]] array of tables"
         )
-
-    entries: list[InventoryTarget] = []
-    for idx, item in enumerate(raw_targets):
-        ctx = f"inventory {path} targets[{idx}]"
-        if not isinstance(item, dict):
-            raise ValueError(f"{ctx} must be a table")
-        unknown = sorted(set(item) - _INVENTORY_ALLOWED_KEYS)
-        if unknown:
-            raise ValueError(f"{ctx} sets unknown key(s): {', '.join(unknown)}")
-        target = item.get("target")
-        if not isinstance(target, str) or not target.strip():
-            raise ValueError(f"{ctx} must set a non-empty 'target' string")
-        label = item.get("label")
-        if label is not None and (not isinstance(label, str) or not label.strip()):
-            raise ValueError(f"{ctx} 'label' must be a non-empty string")
-        port = item.get("port")
-        if port is not None:
-            if (
-                isinstance(port, bool)
-                or not isinstance(port, int)
-                or not (1 <= port <= 65535)
-            ):
-                raise ValueError(f"{ctx} 'port' must be an integer between 1 and 65535")
-
-        overrides: dict[str, Any] = {}
-        for key, value in item.items():
-            if key in ("target", "label", "port"):
-                continue
-            if key == "alpn":
-                if isinstance(value, str):
-                    parts = [p.strip() for p in value.split(",")]
-                elif isinstance(value, list) and all(isinstance(p, str) for p in value):
-                    parts = [p.strip() for p in value]
-                else:
-                    raise ValueError(
-                        f"{ctx} 'alpn' must be a string or list of strings"
-                    )
-                if not parts or any(not p for p in parts):
-                    raise ValueError(
-                        f"{ctx} 'alpn' must contain non-empty protocol names"
-                    )
-                overrides["alpn"] = tuple(parts)
-                continue
-            if key in _INVENTORY_STR_KEYS:
-                if not isinstance(value, str):
-                    raise ValueError(f"{ctx} {key!r} must be a string")
-                if key == "starttls" and value not in STARTTLS_PORTS:
-                    raise ValueError(
-                        f"{ctx} 'starttls' must be one of: {', '.join(STARTTLS_PORTS)}"
-                    )
-                if key == "min_tls_version" and value not in _TLS_VERSIONS:
-                    raise ValueError(
-                        f"{ctx} 'min_tls_version' must be one of: "
-                        f"{', '.join(sorted(_TLS_VERSIONS))}"
-                    )
-                overrides[key] = value
-            elif key in _INVENTORY_BOOL_KEYS:
-                if not isinstance(value, bool):
-                    raise ValueError(f"{ctx} {key!r} must be a bool")
-                overrides[key] = value
-            elif key in _INVENTORY_INT_KEYS:
-                if isinstance(value, bool) or not isinstance(value, int):
-                    raise ValueError(f"{ctx} {key!r} must be an integer")
-                overrides[key] = value
-            elif key in _INVENTORY_FLOAT_KEYS:
-                if (
-                    isinstance(value, bool)
-                    or not isinstance(value, (int, float))
-                    or not math.isfinite(value)
-                    or value <= 0
-                ):
-                    raise ValueError(f"{ctx} {key!r} must be a positive finite number")
-                overrides[key] = float(value)
-            elif key in _INVENTORY_LIST_KEYS:
-                if not isinstance(value, list) or not all(
-                    isinstance(x, str) for x in value
-                ):
-                    raise ValueError(f"{ctx} {key!r} must be a list of strings")
-                overrides[key] = list(value)
-
-        entries.append(
-            InventoryTarget(
-                target=target.strip(),
-                port=port,
-                label=label.strip() if isinstance(label, str) else None,
-                overrides=overrides,
-            )
-        )
-    return entries
+    return [
+        _parse_inventory_entry(f"inventory {path} targets[{idx}]", item)
+        for idx, item in enumerate(raw_targets)
+    ]

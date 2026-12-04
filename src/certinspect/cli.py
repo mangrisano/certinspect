@@ -458,6 +458,30 @@ def _default_port(args: argparse.Namespace) -> int:
     return args.port
 
 
+def _append_host_item(
+    items: list[tuple[bool, str, int, str, InspectOptions]],
+    resolve_errors: list[tuple[str, str]],
+    target: str,
+    port: int,
+    base_label: str,
+    opts: InspectOptions,
+    all_ips: bool,
+) -> None:
+    """Append one host work item (or one per resolved IP when ``all_ips``)."""
+    if not all_ips:
+        items.append((False, target, port, base_label, opts))
+        return
+    try:
+        ips = resolve_host_ips(target, port, family=opts.connection.ip_family)
+    except OSError as err:
+        resolve_errors.append((base_label, str(err)))
+        return
+    sni = opts.servername or target
+    ip_opts = replace(opts, servername=sni)
+    for ip in ips:
+        items.append((False, ip, port, f"{base_label} [{ip}]", ip_opts))
+
+
 def _expand_host_items(
     host_targets: list[str],
     default_port: int,
@@ -467,7 +491,6 @@ def _expand_host_items(
     """Build host work items, expanding each host to all resolved IPs when ``all_ips``."""
     items: list[tuple[bool, str, int, str, InspectOptions]] = []
     resolve_errors: list[tuple[str, str]] = []
-    family = opts.connection.ip_family
     for raw in host_targets:
         try:
             target, port = _split_target(raw, default_port)
@@ -475,18 +498,9 @@ def _expand_host_items(
             resolve_errors.append((raw, str(err)))
             continue
         base_label = _target_label(target, port, default_port)
-        if not all_ips:
-            items.append((False, target, port, base_label, opts))
-            continue
-        try:
-            ips = resolve_host_ips(target, port, family=family)
-        except OSError as err:
-            resolve_errors.append((base_label, str(err)))
-            continue
-        sni = opts.servername or target
-        ip_opts = replace(opts, servername=sni)
-        for ip in ips:
-            items.append((False, ip, port, f"{base_label} [{ip}]", ip_opts))
+        _append_host_item(
+            items, resolve_errors, target, port, base_label, opts, all_ips
+        )
     return items, resolve_errors
 
 
@@ -527,18 +541,9 @@ def _expand_inventory_items(
             resolve_errors.append((entry.label or entry.target, str(err)))
             continue
         base_label = entry.label or _target_label(target, port, entry_default_port)
-        if not all_ips:
-            items.append((False, target, port, base_label, entry_opts))
-            continue
-        try:
-            ips = resolve_host_ips(target, port, family=entry_opts.connection.ip_family)
-        except OSError as err:
-            resolve_errors.append((base_label, str(err)))
-            continue
-        sni = entry_opts.servername or target
-        ip_opts = replace(entry_opts, servername=sni)
-        for ip in ips:
-            items.append((False, ip, port, f"{base_label} [{ip}]", ip_opts))
+        _append_host_item(
+            items, resolve_errors, target, port, base_label, entry_opts, all_ips
+        )
     return items, resolve_errors
 
 
@@ -613,6 +618,147 @@ def _inspect_all(
     return results, errors, codes
 
 
+class _ReloadableTargets:
+    """Thread-safe holder for ``--input`` / ``--inventory`` targets reloaded on SIGHUP."""
+
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        host_targets: list[str],
+        file_targets: list[str],
+        discovered_targets: list[str],
+        inventory_targets: list[InventoryTarget],
+    ) -> None:
+        self._args = args
+        self._lock = threading.Lock()
+        self._hosts = list(host_targets)
+        self._inventory = list(inventory_targets)
+        self._static_prefix = list(args.target)
+        self._discovered_suffix = list(discovered_targets)
+        self._file_targets = list(file_targets)
+
+    def snapshot(self) -> tuple[list[str], list[InventoryTarget]]:
+        with self._lock:
+            return list(self._hosts), list(self._inventory)
+
+    def reload(self) -> None:
+        if self._args.input:
+            self._reload_input(self._args.input)
+        if self._args.inventory:
+            self._reload_inventory(self._args.inventory)
+
+    def _reload_input(self, path: str) -> None:
+        try:
+            reloaded = _read_targets(path)
+        except OSError as err:
+            emit_server_log(
+                self._args.log_format,
+                "error",
+                "reload_failed",
+                f"error: failed to reload targets from {path}: {err}",
+                source=path,
+                error=str(err),
+            )
+            return
+        new_hosts = [*self._static_prefix, *reloaded, *self._discovered_suffix]
+        with self._lock:
+            if not new_hosts and not self._inventory and not self._file_targets:
+                emit_server_log(
+                    self._args.log_format,
+                    "warning",
+                    "reload_empty",
+                    f"warning: {path} yielded no targets; keeping previous list",
+                    source=path,
+                )
+                return
+            self._hosts[:] = new_hosts
+        emit_server_log(
+            self._args.log_format,
+            "info",
+            "targets_reloaded",
+            f"reloaded {len(new_hosts)} target(s) from {path}",
+            source=path,
+            count=len(new_hosts),
+        )
+
+    def _reload_inventory(self, path: str) -> None:
+        try:
+            reloaded_inv = load_inventory(path)
+        except ValueError as err:
+            emit_server_log(
+                self._args.log_format,
+                "error",
+                "reload_failed",
+                f"error: failed to reload inventory {path}: {err}",
+                source=path,
+                error=str(err),
+            )
+            return
+        with self._lock:
+            if not reloaded_inv and not self._hosts and not self._file_targets:
+                emit_server_log(
+                    self._args.log_format,
+                    "warning",
+                    "reload_empty",
+                    f"warning: {path} yielded no targets; keeping previous list",
+                    source=path,
+                )
+                return
+            self._inventory[:] = reloaded_inv
+        emit_server_log(
+            self._args.log_format,
+            "info",
+            "inventory_reloaded",
+            f"reloaded {len(reloaded_inv)} inventory target(s) from {path}",
+            source=path,
+            count=len(reloaded_inv),
+        )
+
+
+def _run_metrics_server(
+    args: argparse.Namespace,
+    host_targets: list[str],
+    file_targets: list[str],
+    discovered_targets: list[str],
+    inventory_targets: list[InventoryTarget],
+    password: bytes | None,
+) -> int:
+    """Run the ``--serve-metrics`` Prometheus exporter and return its exit code."""
+    holder = _ReloadableTargets(
+        args, host_targets, file_targets, discovered_targets, inventory_targets
+    )
+
+    def _collect() -> str:
+        hosts_snapshot, inv_snapshot = holder.snapshot()
+        res, errs, _ = _inspect_all(
+            args,
+            hosts_snapshot,
+            file_targets,
+            password=password,
+            inventory_targets=inv_snapshot,
+        )
+        return format_prometheus(res, errs, warn_days=args.days) + "\n"
+
+    try:
+        serve_metrics(
+            args.serve_metrics,
+            _collect,
+            interval=args.interval,
+            on_reload=holder.reload,
+            log_format=args.log_format,
+        )
+    except OSError as err:
+        emit_server_log(
+            args.log_format,
+            "error",
+            "server_error",
+            f"error: --serve-metrics {args.serve_metrics}: {err}",
+            error=str(err),
+        )
+        return 1
+    return 0
+
+
 def main() -> None:
     """CLI entry point."""
     parser = build_parser()
@@ -635,109 +781,16 @@ def main() -> None:
     )
     password = _resolve_file_password(args)
     if args.serve_metrics:
-        targets_lock = threading.Lock()
-        current_hosts = list(host_targets)
-        current_inventory = list(inventory_targets)
-        static_prefix = list(args.target)
-
-        def _reload_targets() -> None:
-            if args.input:
-                try:
-                    reloaded = _read_targets(args.input)
-                except OSError as err:
-                    emit_server_log(
-                        args.log_format,
-                        "error",
-                        "reload_failed",
-                        f"error: failed to reload targets from {args.input}: {err}",
-                        source=args.input,
-                        error=str(err),
-                    )
-                else:
-                    new_hosts = [*static_prefix, *reloaded, *discovered_targets]
-                    if not new_hosts and not current_inventory and not file_targets:
-                        emit_server_log(
-                            args.log_format,
-                            "warning",
-                            "reload_empty",
-                            f"warning: {args.input} yielded no targets; keeping previous list",
-                            source=args.input,
-                        )
-                    else:
-                        with targets_lock:
-                            current_hosts[:] = new_hosts
-                        emit_server_log(
-                            args.log_format,
-                            "info",
-                            "targets_reloaded",
-                            f"reloaded {len(new_hosts)} target(s) from {args.input}",
-                            source=args.input,
-                            count=len(new_hosts),
-                        )
-            if args.inventory:
-                try:
-                    reloaded_inv = load_inventory(args.inventory)
-                except ValueError as err:
-                    emit_server_log(
-                        args.log_format,
-                        "error",
-                        "reload_failed",
-                        f"error: failed to reload inventory {args.inventory}: {err}",
-                        source=args.inventory,
-                        error=str(err),
-                    )
-                else:
-                    if not reloaded_inv and not current_hosts and not file_targets:
-                        emit_server_log(
-                            args.log_format,
-                            "warning",
-                            "reload_empty",
-                            f"warning: {args.inventory} yielded no targets; keeping previous list",
-                            source=args.inventory,
-                        )
-                    else:
-                        with targets_lock:
-                            current_inventory[:] = reloaded_inv
-                        emit_server_log(
-                            args.log_format,
-                            "info",
-                            "inventory_reloaded",
-                            f"reloaded {len(reloaded_inv)} inventory target(s) from {args.inventory}",
-                            source=args.inventory,
-                            count=len(reloaded_inv),
-                        )
-
-        def _collect() -> str:
-            with targets_lock:
-                hosts_snapshot = list(current_hosts)
-                inv_snapshot = list(current_inventory)
-            res, errs, _ = _inspect_all(
+        sys.exit(
+            _run_metrics_server(
                 args,
-                hosts_snapshot,
+                host_targets,
                 file_targets,
-                password=password,
-                inventory_targets=inv_snapshot,
+                discovered_targets,
+                inventory_targets,
+                password,
             )
-            return format_prometheus(res, errs, warn_days=args.days) + "\n"
-
-        try:
-            serve_metrics(
-                args.serve_metrics,
-                _collect,
-                interval=args.interval,
-                on_reload=_reload_targets,
-                log_format=args.log_format,
-            )
-        except OSError as err:
-            emit_server_log(
-                args.log_format,
-                "error",
-                "server_error",
-                f"error: --serve-metrics {args.serve_metrics}: {err}",
-                error=str(err),
-            )
-            sys.exit(1)
-        sys.exit(0)
+        )
 
     results, errors, codes = _inspect_all(
         args,
