@@ -13,6 +13,7 @@ import math
 import os
 import ssl
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -287,6 +288,12 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         parser.error("--cafile/--capath cannot be combined with --no-verify.")
     if args.servername and args.file:
         parser.error("--servername applies to host targets, not --file.")
+    if args.alpn is not None:
+        if args.file:
+            parser.error("--alpn applies to host targets, not --file.")
+        parts = [p.strip() for p in args.alpn.split(",")]
+        if not parts or any(not p for p in parts):
+            parser.error("--alpn must be a comma-separated list of non-empty protocol names.")
     if args.min_tls_version and args.file:
         parser.error("--min-tls-version applies to host targets, not --file.")
     if args.check_legacy_tls and args.file:
@@ -381,8 +388,8 @@ def _completion_script(parser: argparse.ArgumentParser, shell: str) -> str:
 
 def _collect_targets(
     args: argparse.Namespace, parser: argparse.ArgumentParser
-) -> tuple[list[str], list[str]]:
-    """Return ``(host_targets, file_targets)``, --input and --discover included.
+) -> tuple[list[str], list[str], list[str]]:
+    """Return ``(host_targets, file_targets, discovered_targets)``.
 
     Rejects an empty or inconsistent target set via ``parser.error``; an
     unreadable --input file aborts with exit code 1.
@@ -421,7 +428,7 @@ def _collect_targets(
         parser.error("--export saves a single certificate; give one target.")
     if args.export_chain and len(file_targets) > 1:
         parser.error("--export-chain saves a single chain; give one --file.")
-    return host_targets, file_targets
+    return host_targets, file_targets, discovered_targets
 
 
 def _default_port(args: argparse.Namespace) -> int:
@@ -558,18 +565,53 @@ def main() -> None:
         code = _run_discover_only(args)
         sys.exit(0 if args.exit_zero else code)
 
-    host_targets, file_targets = _collect_targets(args, parser)
+    host_targets, file_targets, discovered_targets = _collect_targets(args, parser)
     password = _resolve_file_password(args)
     if args.serve_metrics:
+        targets_lock = threading.Lock()
+        current_hosts = list(host_targets)
+        static_prefix = list(args.target)
+
+        def _reload_targets() -> None:
+            if not args.input:
+                return
+            try:
+                reloaded = _read_targets(args.input)
+            except OSError as err:
+                print(
+                    f"error: failed to reload targets from {args.input}: {err}",
+                    file=sys.stderr,
+                )
+                return
+            new_hosts = [*static_prefix, *reloaded, *discovered_targets]
+            if not new_hosts and not file_targets:
+                print(
+                    f"warning: {args.input} yielded no targets; keeping previous list",
+                    file=sys.stderr,
+                )
+                return
+            with targets_lock:
+                current_hosts[:] = new_hosts
+            print(
+                f"reloaded {len(new_hosts)} target(s) from {args.input}",
+                file=sys.stderr,
+            )
 
         def _collect() -> str:
+            with targets_lock:
+                hosts_snapshot = list(current_hosts)
             res, errs, _ = _inspect_all(
-                args, host_targets, file_targets, password=password
+                args, hosts_snapshot, file_targets, password=password
             )
             return format_prometheus(res, errs, warn_days=args.days) + "\n"
 
         try:
-            serve_metrics(args.serve_metrics, _collect, interval=args.interval)
+            serve_metrics(
+                args.serve_metrics,
+                _collect,
+                interval=args.interval,
+                on_reload=_reload_targets,
+            )
         except OSError as err:
             print(
                 f"error: --serve-metrics {args.serve_metrics}: {err}", file=sys.stderr

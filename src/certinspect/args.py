@@ -79,7 +79,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--port",
         type=int,
         default=443,
-        help="TCP port to connect to (default: 443).",
+        help=(
+            "TCP port to connect to (default: 443, or the protocol's standard "
+            "port when --starttls is used)."
+        ),
     )
     parser.add_argument(
         "--timeout",
@@ -538,7 +541,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Upgrade a plaintext connection to TLS before inspecting (host "
             "targets only). When --port is left at its default, the protocol's "
-            "standard port is used (smtp=587, imap=143, pop3=110, ftp=21)."
+            "standard port is used (smtp=587, imap=143, pop3=110, ftp=21, "
+            "postgres=5432, ldap=389)."
+        ),
+    )
+    parser.add_argument(
+        "--alpn",
+        metavar="PROTO[,PROTO...]",
+        help=(
+            "Comma-separated ALPN protocol list to offer during the TLS "
+            "handshake (e.g. 'h2,http/1.1'; host targets only). The selected "
+            "protocol is reported in text and JSON output."
         ),
     )
     output_group.add_argument(
@@ -558,7 +571,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Run a standalone Prometheus HTTP exporter listening on ADDR "
             "(e.g. '127.0.0.1:9117', '0.0.0.0:9117', or ':9117') exposing "
-            "/metrics and /healthz. Results are cached for --interval seconds."
+            "/metrics, /healthz, and /readyz. Results are refreshed in the "
+            "background every --interval seconds."
         ),
     )
     parser.add_argument(

@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.request
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import unquote, urlsplit
@@ -302,6 +302,94 @@ def _starttls_imap(sock: socket.socket, reply: Callable[[], _Readable]) -> None:
     raise ValueError("STARTTLS reply has too many lines")
 
 
+_POSTGRES_SSL_REQUEST = b"\x00\x00\x00\x08\x04\xd2\x16\x2f"
+# BER-encoded LDAPv3 ExtendedRequest (messageID=1, OID 1.3.6.1.4.1.1466.20037).
+_LDAP_STARTTLS_REQUEST = b"\x30\x1d\x02\x01\x01\x77\x18\x80\x161.3.6.1.4.1.1466.20037"
+_MAX_LDAP_RESPONSE_BYTES = 65536
+
+
+def _read_exact(reader: _Readable, count: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < count:
+        chunk = reader.recv(count - len(chunks))
+        if not chunk:
+            raise ValueError("connection closed during STARTTLS")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+def _read_ber_tlv(reader: _Readable, max_len: int) -> tuple[int, bytes]:
+    header = _read_exact(reader, 2)
+    tag, first_len = header[0], header[1]
+    if (tag & 0x1F) == 0x1F:
+        raise ValueError("multi-byte BER tags not supported in LDAP StartTLS")
+    if first_len < 0x80:
+        length = first_len
+    elif first_len == 0x80:
+        raise ValueError("indefinite BER length not supported in LDAP StartTLS")
+    else:
+        num_octets = first_len & 0x7F
+        if num_octets > 4:
+            raise ValueError("LDAP StartTLS response length exceeds limit")
+        length = int.from_bytes(_read_exact(reader, num_octets), "big")
+    if length > max_len:
+        raise ValueError("LDAP StartTLS response too large")
+    return tag, _read_exact(reader, length)
+
+
+def _parse_ber_tlv(data: bytes, offset: int = 0) -> tuple[int, bytes, int]:
+    if offset + 2 > len(data):
+        raise ValueError("truncated LDAP StartTLS response")
+    tag = data[offset]
+    if (tag & 0x1F) == 0x1F:
+        raise ValueError("multi-byte BER tags not supported in LDAP StartTLS")
+    first_len = data[offset + 1]
+    pos = offset + 2
+    if first_len < 0x80:
+        length = first_len
+    elif first_len == 0x80:
+        raise ValueError("indefinite BER length not supported in LDAP StartTLS")
+    else:
+        num_octets = first_len & 0x7F
+        if num_octets > 4 or pos + num_octets > len(data):
+            raise ValueError("malformed BER length in LDAP StartTLS response")
+        length = int.from_bytes(data[pos : pos + num_octets], "big")
+        pos += num_octets
+    end = pos + length
+    if end > len(data):
+        raise ValueError("truncated BER value in LDAP StartTLS response")
+    return tag, data[pos:end], end
+
+
+def _starttls_postgres(sock: socket.socket, reply: Callable[[], _Readable]) -> None:
+    sock.sendall(_POSTGRES_SSL_REQUEST)
+    code = _read_exact(reply(), 1)
+    if code == b"S":
+        return
+    if code == b"N":
+        raise ValueError("PostgreSQL server refused SSL")
+    raise ValueError(f"unexpected PostgreSQL SSL response: {code!r}")
+
+
+def _starttls_ldap(sock: socket.socket, reply: Callable[[], _Readable]) -> None:
+    sock.sendall(_LDAP_STARTTLS_REQUEST)
+    outer_tag, outer_val = _read_ber_tlv(reply(), _MAX_LDAP_RESPONSE_BYTES)
+    if outer_tag != 0x30:
+        raise ValueError(f"unexpected LDAP StartTLS response tag: 0x{outer_tag:02x}")
+    msg_tag, msg_val, pos = _parse_ber_tlv(outer_val, 0)
+    if msg_tag != 0x02 or msg_val != b"\x01":
+        raise ValueError("unexpected LDAP StartTLS messageID")
+    resp_tag, resp_val, _ = _parse_ber_tlv(outer_val, pos)
+    if resp_tag != 0x78:
+        raise ValueError(f"unexpected LDAP response op tag: 0x{resp_tag:02x}")
+    rc_tag, rc_val, _ = _parse_ber_tlv(resp_val, 0)
+    if rc_tag != 0x0A or not rc_val:
+        raise ValueError("missing resultCode in LDAP StartTLS response")
+    result_code = int.from_bytes(rc_val, "big")
+    if result_code != 0:
+        raise ValueError(f"LDAP StartTLS rejected (resultCode={result_code})")
+
+
 @dataclass(frozen=True)
 class _StartTlsProtocol:
     default_port: int
@@ -313,6 +401,8 @@ _STARTTLS_PROTOCOLS: dict[str, _StartTlsProtocol] = {
     "imap": _StartTlsProtocol(143, _starttls_imap),
     "pop3": _StartTlsProtocol(110, _starttls_pop3),
     "ftp": _StartTlsProtocol(21, _starttls_ftp),
+    "postgres": _StartTlsProtocol(5432, _starttls_postgres),
+    "ldap": _StartTlsProtocol(389, _starttls_ldap),
 }
 
 # Standard plaintext ports for the STARTTLS-capable protocols, used as the
@@ -338,6 +428,7 @@ def _connection_info(ssock: ssl.SSLSocket) -> ConnectionInfo:
         tls_version=ssock.version(),
         cipher=cipher[0] if cipher else None,
         chain=_chain(ssock, "get_unverified_chain"),
+        alpn=ssock.selected_alpn_protocol(),
     )
 
 
@@ -354,10 +445,13 @@ def _handshake(
     proxy: str | None = None,
     no_proxy: bool = False,
     family: int = socket.AF_UNSPEC,
+    alpn: Sequence[str] | None = None,
     include_verified_chain: bool = False,
 ) -> tuple[bytes, ConnectionInfo, list[x509.Certificate]]:
     if client_cert:
         context.load_cert_chain(certfile=client_cert, keyfile=client_key)
+    if alpn:
+        context.set_alpn_protocols(list(alpn))
     connect_timeout, read_timeout = _split_timeout(timeout)
     resolved_proxy = _resolve_proxy(host, proxy, no_proxy)
     with _open_socket(
@@ -385,15 +479,17 @@ def get_server_cert(
     proxy: str | None = None,
     no_proxy: bool = False,
     family: int = socket.AF_UNSPEC,
+    alpn: Sequence[str] | None = None,
 ) -> tuple[bytes, ConnectionInfo]:
     """Return the server certificate (DER bytes) and connection info.
 
     The connection info holds the negotiated ``tls_version``, the ``cipher``
-    suite name, and the ``chain`` presented by the server (leaf first) when
-    the interpreter exposes it (Python 3.13+), otherwise [].
+    suite name, the negotiated ``alpn`` protocol (or None), and the ``chain``
+    presented by the server (leaf first) when the interpreter exposes it
+    (Python 3.13+), otherwise [].
 
-    When ``starttls`` is set (smtp, imap, pop3 or ftp) the plaintext protocol
-    is upgraded to TLS before the certificate is read.
+    When ``starttls`` is set (smtp, imap, pop3, ftp, postgres or ldap) the
+    plaintext protocol is upgraded to TLS before the certificate is read.
 
     ``servername`` overrides the SNI hostname sent in the TLS handshake; it
     defaults to ``host``. Use it to reach a specific backend by IP while still
@@ -419,6 +515,7 @@ def get_server_cert(
         proxy=proxy,
         no_proxy=no_proxy,
         family=family,
+        alpn=alpn,
     )
     return der, conn
 
@@ -436,6 +533,7 @@ def fetch_verified_cert(
     proxy: str | None = None,
     no_proxy: bool = False,
     family: int = socket.AF_UNSPEC,
+    alpn: Sequence[str] | None = None,
 ) -> tuple[bytes, ConnectionInfo, bool, str | None, list[x509.Certificate]]:
     """Fetch and verify the server certificate in a single TLS handshake.
 
@@ -462,6 +560,7 @@ def fetch_verified_cert(
             proxy=proxy,
             no_proxy=no_proxy,
             family=family,
+            alpn=alpn,
             include_verified_chain=True,
         )
         verified = verified or [x509.load_der_x509_certificate(der)]
@@ -479,6 +578,7 @@ def fetch_verified_cert(
             proxy=proxy,
             no_proxy=no_proxy,
             family=family,
+            alpn=alpn,
         )
         return der, conn, False, reason, []
 
@@ -500,6 +600,7 @@ def probe_legacy_tls(
     proxy: str | None = None,
     no_proxy: bool = False,
     family: int = socket.AF_UNSPEC,
+    alpn: Sequence[str] | None = None,
 ) -> list[str]:
     """Return the deprecated TLS versions (TLSv1, TLSv1.1) accepted by ``host``.
 
@@ -535,6 +636,7 @@ def probe_legacy_tls(
                 proxy=proxy,
                 no_proxy=no_proxy,
                 family=family,
+                alpn=alpn,
             )
         except (OSError, ssl.SSLError, ValueError):
             continue
@@ -586,6 +688,7 @@ def verify_chain(
     proxy: str | None = None,
     no_proxy: bool = False,
     family: int = socket.AF_UNSPEC,
+    alpn: Sequence[str] | None = None,
 ) -> tuple[bool, str | None, list[x509.Certificate]]:
     """Check whether the server's certificate chain is trusted.
 
@@ -625,6 +728,7 @@ def verify_chain(
             proxy=proxy,
             no_proxy=no_proxy,
             family=family,
+            alpn=alpn,
             include_verified_chain=True,
         )
         chain = verified or [x509.load_der_x509_certificate(der)]

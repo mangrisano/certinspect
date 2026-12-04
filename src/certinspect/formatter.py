@@ -75,6 +75,8 @@ def _extension_lines(info: CertificateInfo) -> list[str]:
         lines.append(_row("TLS version", info["tls_version"]))
     if info.get("cipher"):
         lines.append(_row("Cipher", info["cipher"]))
+    if info.get("alpn"):
+        lines.append(_row("ALPN", info["alpn"]))
     if "legacy_tls_accepted" in info:
         accepted = info["legacy_tls_accepted"]
         lines.append(
@@ -242,6 +244,8 @@ def _result_to_v2(target: str | None, info: CertificateInfo) -> dict:
             "tls_version": info.get("tls_version"),
             "cipher": info.get("cipher"),
         }
+        if info.get("alpn") is not None:
+            conn_section["alpn"] = info["alpn"]
         if "legacy_tls_accepted" in info:
             conn_section["legacy_tls_accepted"] = info["legacy_tls_accepted"]
         result["connection"] = conn_section
@@ -584,7 +588,12 @@ def format_nagios(
 
 def _prometheus_label(value: str) -> str:
     """Escape a string for use as a Prometheus label value."""
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
 
 
 def format_prometheus(
@@ -595,25 +604,28 @@ def format_prometheus(
     """Render results as Prometheus textfile-collector metrics.
 
     Exposes one ``certinspect_up`` series per target (1 when inspected, 0
-    when unreachable) plus ``certinspect_cert_expiry_days`` and
-    ``certinspect_cert_valid`` for the targets that could be inspected.
+    when unreachable) plus ``certinspect_cert_expiry_days``,
+    ``certinspect_cert_not_after_timestamp_seconds``, ``certinspect_cert_valid``,
+    and ``certinspect_cert_info`` for the targets that could be inspected.
 
-    Three further gauges are emitted only for the targets whose check actually
+    Conditional gauges are emitted only for the targets whose check actually
     ran, so a scrape never carries a misleading 0 for a check that was not
-    requested: ``certinspect_hostname_match`` (host targets), and — when
-    ``--verify`` is used — ``certinspect_chain_trusted`` and
-    ``certinspect_cert_revoked`` (the latter only when OCSP/CRL gave a
+    requested: ``certinspect_hostname_match`` (host targets),
+    ``certinspect_chain_min_expiry_days`` (when intermediate/root chain certs
+    are available), and — when ``--verify`` is used — ``certinspect_chain_trusted``
+    and ``certinspect_cert_revoked`` (the latter only when OCSP/CRL gave a
     definitive GOOD/REVOKED answer). ``certinspect_policy_ok`` is emitted only
     when policy checks were requested (1 when the target passed them, 0 when it
     violated at least one).
     """
-    up, expiry, valid = [], [], []
-    hostname_match, chain_trusted, revoked = [], [], []
+    up, expiry, not_after, valid, cert_info = [], [], [], [], []
+    hostname_match, chain_trusted, chain_min_expiry, revoked = [], [], [], []
     policy_ok = []
 
     for target, info, _ in results:
         label = _prometheus_label(target or info["subject"])
         days = info["days_to_expire"]
+        not_after_ts = int(info["not_valid_after"].timestamp())
         is_valid = (
             0
             if _status_of(info, warn_days)
@@ -622,7 +634,20 @@ def format_prometheus(
         )
         up.append(f'certinspect_up{{target="{label}"}} 1')
         expiry.append(f'certinspect_cert_expiry_days{{target="{label}"}} {days}')
+        not_after.append(
+            f'certinspect_cert_not_after_timestamp_seconds{{target="{label}"}} {not_after_ts}'
+        )
         valid.append(f'certinspect_cert_valid{{target="{label}"}} {is_valid}')
+        cert_info.append(
+            "certinspect_cert_info{"
+            f'target="{label}",'
+            f'subject="{_prometheus_label(info["subject"])}",'
+            f'issuer="{_prometheus_label(info["issuer"])}",'
+            f'fingerprint_sha256="{_prometheus_label(info["fingerprint_sha256"])}",'
+            f'key_type="{_prometheus_label(info["key_type"])}",'
+            f'tls_version="{_prometheus_label(info.get("tls_version") or "")}"'
+            "} 1"
+        )
 
         if info.get("hostname_match") is not None:
             hit = 1 if info["hostname_match"] else 0
@@ -632,6 +657,11 @@ def format_prometheus(
         if "chain_trusted" in info:
             hit = 1 if info["chain_trusted"] else 0
             chain_trusted.append(f'certinspect_chain_trusted{{target="{label}"}} {hit}')
+        if info.get("chain_min_expiry_days") is not None:
+            chain_min_expiry.append(
+                f'certinspect_chain_min_expiry_days{{target="{label}"}} '
+                f'{info["chain_min_expiry_days"]}'
+            )
         if info.get("revocation_status") in (
             RevocationStatus.GOOD,
             RevocationStatus.REVOKED,
@@ -653,9 +683,15 @@ def format_prometheus(
         "# HELP certinspect_cert_expiry_days Days until the certificate expires.",
         "# TYPE certinspect_cert_expiry_days gauge",
         *expiry,
+        "# HELP certinspect_cert_not_after_timestamp_seconds Unix timestamp when the certificate expires.",
+        "# TYPE certinspect_cert_not_after_timestamp_seconds gauge",
+        *not_after,
         "# HELP certinspect_cert_valid Whether the certificate is within its validity window (1) or not (0).",
         "# TYPE certinspect_cert_valid gauge",
         *valid,
+        "# HELP certinspect_cert_info Static metadata about the inspected certificate (always 1).",
+        "# TYPE certinspect_cert_info gauge",
+        *cert_info,
     ]
     # The conditional gauges are appended only when at least one target
     # produced a value, so scrapes stay free of metrics for checks that were
@@ -671,6 +707,12 @@ def format_prometheus(
             "# HELP certinspect_chain_trusted Whether the certificate chain is trusted (1) or not (0).",
             "# TYPE certinspect_chain_trusted gauge",
             *chain_trusted,
+        ]
+    if chain_min_expiry:
+        lines += [
+            "# HELP certinspect_chain_min_expiry_days Minimum days to expiry among non-leaf certificates in the chain.",
+            "# TYPE certinspect_chain_min_expiry_days gauge",
+            *chain_min_expiry,
         ]
     if revoked:
         lines += [

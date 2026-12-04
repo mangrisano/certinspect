@@ -66,6 +66,13 @@ class _FakeSocket:
         ("pop3", b"+OK ready\r\n+OK begin TLS\r\n", b"STLS\r\n"),
         ("imap", b"* OK ready\r\na001 OK begin TLS\r\n", b"a001 STARTTLS\r\n"),
         ("ftp", b"220 ready\r\n234 go ahead\r\n", b"AUTH TLS\r\n"),
+        ("postgres", b"S", b"\x00\x00\x00\x08\x04\xd2\x16\x2f"),
+        (
+            "ldap",
+            # LDAPMessage(messageID=1, ExtendedResponse(resultCode=0, matchedDN="", diagnosticMessage=""))
+            b"\x30\x0c\x02\x01\x01\x78\x07\x0a\x01\x00\x04\x00\x04\x00",
+            b"1.3.6.1.4.1.1466.20037",
+        ),
     ],
 )
 def test_negotiate_starttls_success(protocol, script, command):
@@ -74,6 +81,76 @@ def test_negotiate_starttls_success(protocol, script, command):
     sock = _FakeSocket(script)
     _negotiate_starttls(sock, protocol)
     assert command in sock.sent
+
+
+def test_negotiate_starttls_postgres_and_ldap_rejections():
+    from certinspect.fetch import STARTTLS_PORTS, _negotiate_starttls
+
+    assert STARTTLS_PORTS["postgres"] == 5432
+    assert STARTTLS_PORTS["ldap"] == 389
+
+    with pytest.raises(ValueError, match="refused SSL"):
+        _negotiate_starttls(_FakeSocket(b"N"), "postgres")
+    with pytest.raises(ValueError, match="unexpected PostgreSQL"):
+        _negotiate_starttls(_FakeSocket(b"E"), "postgres")
+
+    # LDAP ExtendedResponse with resultCode=2 (protocolError)
+    ldap_err = b"\x30\x0c\x02\x01\x01\x78\x07\x0a\x01\x02\x04\x00\x04\x00"
+    with pytest.raises(ValueError, match="resultCode=2"):
+        _negotiate_starttls(_FakeSocket(ldap_err), "ldap")
+    # Indefinite BER length is rejected
+    with pytest.raises(ValueError, match="indefinite BER"):
+        _negotiate_starttls(_FakeSocket(b"\x30\x80"), "ldap")
+    # Multi-byte high-tag-number BER tags are rejected
+    with pytest.raises(ValueError, match="multi-byte BER"):
+        _negotiate_starttls(_FakeSocket(b"\x1f\x01"), "ldap")
+
+
+def test_handshake_offers_alpn_and_records_selected_protocol(monkeypatch):
+    from certinspect import fetch
+
+    offered: list[list[str]] = []
+
+    class _FakeSSLSock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def getpeercert(self, binary_form=False):
+            return b"DER" if binary_form else {}
+
+        def version(self):
+            return "TLSv1.3"
+
+        def cipher(self):
+            return ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256)
+
+        def selected_alpn_protocol(self):
+            return "h2"
+
+    class _FakeCtx:
+        def set_alpn_protocols(self, protos):
+            offered.append(list(protos))
+
+        def wrap_socket(self, sock, server_hostname=None):
+            return _FakeSSLSock()
+
+    class _DummySock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(fetch, "_open_socket", lambda *a, **k: _DummySock())
+    der, conn, _ = fetch._handshake(
+        "example.com", 443, 5.0, _FakeCtx(), alpn=("h2", "http/1.1")
+    )
+    assert der == b"DER"
+    assert offered == [["h2", "http/1.1"]]
+    assert conn["alpn"] == "h2"
 
 
 def test_negotiate_starttls_smtp_sends_ehlo():

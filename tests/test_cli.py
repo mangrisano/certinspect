@@ -3061,3 +3061,234 @@ def test_metrics_server_returns_500_when_collector_raises():
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_metrics_server_readyz_meta_metrics_head_landing_and_gzip():
+    import gzip
+    import threading
+    import urllib.error
+    import urllib.request
+    from certinspect.server import create_metrics_server
+
+    server = create_metrics_server(
+        "127.0.0.1:19120", lambda: 'certinspect_up{target="a"} 1\n', interval=60.0
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        # Before first collection: /healthz is 200, /readyz is 503.
+        with urllib.request.urlopen(f"{base}/healthz", timeout=2.0) as resp:
+            assert resp.status == 200
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"{base}/readyz", timeout=2.0)
+        assert exc_info.value.code == 503
+
+        # Landing page links to all endpoints.
+        with urllib.request.urlopen(f"{base}/", timeout=2.0) as resp:
+            assert resp.status == 200
+            landing = resp.read().decode()
+            assert "/metrics" in landing
+            assert "/healthz" in landing
+            assert "/readyz" in landing
+
+        # First /metrics scrape warms the cache and flips /readyz to 200.
+        with urllib.request.urlopen(f"{base}/metrics", timeout=2.0) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Encoding") is None
+            assert resp.headers.get("Vary") == "Accept-Encoding"
+            plain = resp.read().decode()
+        assert 'certinspect_up{target="a"} 1' in plain
+        assert "certinspect_scrape_duration_seconds " in plain
+        assert "certinspect_last_success_timestamp_seconds " in plain
+        assert "certinspect_scrape_errors_total 0" in plain
+
+        with urllib.request.urlopen(f"{base}/readyz", timeout=2.0) as resp:
+            assert resp.status == 200
+            assert resp.read() == b"ok\n"
+
+        # Gzip compression when client advertises Accept-Encoding: gzip.
+        req_gz = urllib.request.Request(
+            f"{base}/metrics", headers={"Accept-Encoding": "gzip"}
+        )
+        with urllib.request.urlopen(req_gz, timeout=2.0) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Encoding") == "gzip"
+            decompressed = gzip.decompress(resp.read()).decode()
+        assert decompressed == plain
+
+        # Respect explicit q=0 rejection of gzip.
+        req_no_gz = urllib.request.Request(
+            f"{base}/metrics", headers={"Accept-Encoding": "gzip;q=0"}
+        )
+        with urllib.request.urlopen(req_no_gz, timeout=2.0) as resp:
+            assert resp.headers.get("Content-Encoding") is None
+            assert resp.read().decode() == plain
+
+        # HEAD returns headers and empty body on /healthz, /readyz, /metrics.
+        for path in ("/healthz", "/readyz", "/metrics"):
+            head_req = urllib.request.Request(f"{base}{path}", method="HEAD")
+            with urllib.request.urlopen(head_req, timeout=2.0) as resp:
+                assert resp.status == 200
+                assert int(resp.headers["Content-Length"]) > 0
+                assert resp.read() == b""
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_metrics_cache_stale_while_revalidate_on_error_and_in_flight():
+    import threading
+    import time
+    from certinspect.server import MetricsCache
+
+    started = threading.Event()
+    release = threading.Event()
+    mode = "ok"
+
+    def _collect() -> str:
+        if mode == "ok":
+            return "certinspect_up 1\n"
+        if mode == "boom":
+            raise RuntimeError("transient outage")
+        started.set()
+        release.wait(timeout=5.0)
+        return "certinspect_up 2\n"
+
+    cache = MetricsCache(_collect, interval=0.01)
+    assert not cache.is_ready()
+    first = cache.get()
+    assert cache.is_ready()
+    assert "certinspect_up 1" in first
+    assert "certinspect_scrape_errors_total 0" in first
+
+    # Subsequent refresh failure keeps serving stale payload and increments error counter.
+    mode = "boom"
+    time.sleep(0.02)
+    stale_after_err = cache.get()
+    assert "certinspect_up 1" in stale_after_err
+    assert "certinspect_scrape_errors_total 1" in stale_after_err
+
+    # While a slow refresh is in flight, get() returns the stale snapshot immediately.
+    mode = "slow"
+    time.sleep(0.02)
+    bg = threading.Thread(target=cache.refresh, daemon=True)
+    bg.start()
+    assert started.wait(timeout=2.0)
+
+    t0 = time.monotonic()
+    during_refresh = cache.get()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert "certinspect_up 1" in during_refresh
+
+    release.set()
+    bg.join(timeout=2.0)
+    updated = cache.get()
+    assert "certinspect_up 2" in updated
+
+
+def test_serve_metrics_reloads_input_on_sighup(monkeypatch, tmp_path):
+    import os
+    import signal
+    import threading
+    import time
+
+    if not hasattr(signal, "SIGHUP"):
+        pytest.skip("SIGHUP not available on this platform")
+
+    hosts_file = tmp_path / "hosts.txt"
+    hosts_file.write_text("first.example\n", encoding="utf-8")
+
+    seen: list[list[str]] = []
+    first_done = threading.Event()
+    second_done = threading.Event()
+
+    def _fake_inspect_all(_args, host_targets, _file_targets, **_kw):
+        seen.append(list(host_targets))
+        if len(seen) == 1:
+            first_done.set()
+        elif "second.example" in host_targets:
+            second_done.set()
+        return [], [(h, "stub") for h in host_targets], [1 for _ in host_targets]
+
+    monkeypatch.setattr("certinspect.cli._inspect_all", _fake_inspect_all)
+
+    def _driver() -> None:
+        assert first_done.wait(timeout=3.0)
+        hosts_file.write_text("second.example\n", encoding="utf-8")
+        os.kill(os.getpid(), signal.SIGHUP)
+        assert second_done.wait(timeout=3.0)
+        time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    driver = threading.Thread(target=_driver, daemon=True)
+    driver.start()
+    code = _run_main(
+        monkeypatch,
+        [
+            "--serve-metrics",
+            "127.0.0.1:19121",
+            "--interval",
+            "300",
+            "--input",
+            str(hosts_file),
+        ],
+    )
+    driver.join(timeout=2.0)
+    assert code == 0
+    assert seen[0] == ["first.example"]
+    assert any(batch == ["second.example"] for batch in seen[1:])
+
+
+def test_main_alpn_flag_validation_and_output(monkeypatch, capsys, make_cert):
+    assert _run_main(monkeypatch, ["--alpn", "h2", "--file", "cert.pem"]) == 2
+    assert _run_main(monkeypatch, ["--alpn", " , ", "example.com"]) == 2
+    assert _run_main(monkeypatch, ["--alpn", "h2,,http/1.1", "example.com"]) == 2
+
+    captured_kwargs: list[dict] = []
+
+    def _fake_get(host, port=443, timeout=5.0, **kw):
+        captured_kwargs.append(kw)
+        return (
+            make_cert(san=[host]),
+            {"tls_version": "TLSv1.3", "cipher": "TLS_AES_256_GCM_SHA384", "chain": [], "alpn": "h2"},
+        )
+
+    monkeypatch.setattr("certinspect.cli.get_server_cert", _fake_get)
+    code = _run_main(
+        monkeypatch, ["--no-verify", "--alpn", "h2,http/1.1", "example.com"]
+    )
+    assert code == 0
+    assert captured_kwargs[-1]["alpn"] == ("h2", "http/1.1")
+    out = capsys.readouterr().out
+    assert "ALPN:           h2" in out
+
+    code_json = _run_main(
+        monkeypatch,
+        ["--no-verify", "--alpn", "h2", "--json", "--schema", "2", "example.com"],
+    )
+    assert code_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["results"][0]["connection"]["alpn"] == "h2"
+
+
+def test_metrics_server_releases_semaphore_if_thread_spawn_fails(monkeypatch):
+    import http.server
+    from certinspect.server import create_metrics_server
+
+    server = create_metrics_server("127.0.0.1:19122", lambda: "certinspect_up 1\n")
+    try:
+        def _fail_spawn(self, request, client_address):
+            raise RuntimeError("cannot start thread")
+
+        monkeypatch.setattr(
+            http.server.ThreadingHTTPServer, "process_request", _fail_spawn
+        )
+        with pytest.raises(RuntimeError, match="cannot start thread"):
+            server.process_request(object(), ("127.0.0.1", 12345))  # type: ignore[arg-type]
+        # Semaphore permit must have been released so full capacity remains.
+        assert server._conn_semaphore._value == 64
+    finally:
+        server.server_close()

@@ -10,7 +10,7 @@ optional check ran is still signalled by the presence of its key.
 """
 
 from datetime import datetime
-from typing import NamedTuple, TypedDict
+from typing import NamedTuple, NotRequired, TypedDict
 
 from cryptography import x509
 
@@ -45,12 +45,14 @@ class CertificateInfo(TypedDict, total=False):
     status: Status
     tls_version: str | None
     cipher: str | None
+    alpn: str | None
     legacy_tls_accepted: list[str]
     hostname_match: bool | None
     chain_trusted: bool
     chain_error: str | None
     chain_diagnosis: dict[str, str]
     chain_warnings: list[str]
+    chain_min_expiry_days: int
     chain: list[dict]
     revocation_status: RevocationStatus
     revocation_detail: str | None
@@ -75,9 +77,11 @@ class ConnectionInfo(TypedDict):
     """The handshake of ``fetch.get_server_cert``.
 
     ``chain`` is the chain as the server sent it, leaf first; it is empty
-    before Python 3.13, which cannot expose it.
+    before Python 3.13, which cannot expose it. ``alpn`` is the negotiated
+    ALPN protocol name when one was selected, otherwise None.
     """
 
     tls_version: str | None
     cipher: str | None
     chain: list[x509.Certificate]
+    alpn: NotRequired[str | None]

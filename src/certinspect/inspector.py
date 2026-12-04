@@ -10,6 +10,7 @@ import socket
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, fields
+from datetime import datetime, timezone
 from typing import Any
 
 from certinspect import fetch as _fetch_mod
@@ -66,6 +67,7 @@ class ConnectionOptions:
     no_proxy: bool = False
     ipv4: bool = False
     ipv6: bool = False
+    alpn: tuple[str, ...] | None = None
 
     @property
     def ip_family(self) -> int:
@@ -109,6 +111,8 @@ class ConnectionOptions:
             kwargs["family"] = socket.AF_INET
         elif self.ipv6:
             kwargs["family"] = socket.AF_INET6
+        if self.alpn:
+            kwargs["alpn"] = self.alpn
         return kwargs
 
 
@@ -187,17 +191,20 @@ class InspectOptions:
     no_proxy: bool = False
     ipv4: bool = False
     ipv6: bool = False
+    alpn: tuple[str, ...] | None = None
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> "InspectOptions":
         """Build the options from parsed CLI arguments."""
-        return cls(
-            **{
-                f.name: getattr(args, f.name)
-                for f in fields(cls)
-                if f.name not in ("file", "password")
-            }
-        )
+        values = {
+            f.name: getattr(args, f.name)
+            for f in fields(cls)
+            if f.name not in ("file", "password")
+        }
+        raw_alpn = values.get("alpn")
+        if isinstance(raw_alpn, str):
+            values["alpn"] = tuple(p.strip() for p in raw_alpn.split(",") if p.strip())
+        return cls(**values)
 
     @property
     def connection(self) -> ConnectionOptions:
@@ -216,6 +223,7 @@ class InspectOptions:
             no_proxy=self.no_proxy,
             ipv4=self.ipv4,
             ipv6=self.ipv6,
+            alpn=self.alpn,
         )
 
     @property
@@ -466,6 +474,8 @@ def inspect_target(
     if conn:
         info["tls_version"] = conn["tls_version"]
         info["cipher"] = conn["cipher"]
+        if conn.get("alpn") is not None:
+            info["alpn"] = conn["alpn"]
     if opts.check_legacy_tls and target and not opts.file:
         conn_opts = opts.connection
         info["legacy_tls_accepted"] = backend.probe_legacy_tls(
@@ -506,6 +516,11 @@ def inspect_target(
     chain_warnings = chain_expiry_warnings(chain_certs, opts.days)
     if chain_warnings:
         info["chain_warnings"] = chain_warnings
+    if len(chain_certs) > 1:
+        now = datetime.now(timezone.utc)
+        info["chain_min_expiry_days"] = min(
+            (c.not_valid_after_utc - now).days for c in chain_certs[1:]
+        )
 
     if opts.chain:
         presented = (conn.get("chain") or [cert]) if conn else (file_bundle or [cert])

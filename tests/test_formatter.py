@@ -318,13 +318,32 @@ def test_format_nagios_perfdata_agrees_with_the_plugin_state(
 
 def test_format_prometheus_exposes_metrics(make_cert):
     info = _info(make_cert(days_valid=42))
+    info["tls_version"] = "TLSv1.3"
     results = [("example.com", info, 0)]
     text = format_prometheus(results)
     assert "# TYPE certinspect_cert_expiry_days gauge" in text
+    assert "# TYPE certinspect_cert_not_after_timestamp_seconds gauge" in text
+    assert "# TYPE certinspect_cert_info gauge" in text
     assert 'certinspect_up{target="example.com"} 1' in text
     assert 'certinspect_cert_valid{target="example.com"} 1' in text
     days = info["days_to_expire"]
     assert f'certinspect_cert_expiry_days{{target="example.com"}} {days}' in text
+    ts = int(info["not_valid_after"].timestamp())
+    assert (
+        f'certinspect_cert_not_after_timestamp_seconds{{target="example.com"}} {ts}'
+        in text
+    )
+    assert 'certinspect_cert_info{target="example.com",' in text
+    assert f'fingerprint_sha256="{info["fingerprint_sha256"]}"' in text
+    assert 'tls_version="TLSv1.3"} 1' in text
+
+
+def test_format_prometheus_exposes_chain_min_expiry_days(make_cert):
+    info = _info(make_cert(days_valid=42))
+    info["chain_min_expiry_days"] = 12
+    text = format_prometheus([("example.com", info, 0)])
+    assert "# TYPE certinspect_chain_min_expiry_days gauge" in text
+    assert 'certinspect_chain_min_expiry_days{target="example.com"} 12' in text
 
 
 def test_format_prometheus_marks_expired_as_invalid(make_cert):
@@ -418,7 +437,9 @@ def test_format_prometheus_output_parses_with_prometheus_client(make_cert):
     assert set(families) == {
         "certinspect_up",
         "certinspect_cert_expiry_days",
+        "certinspect_cert_not_after_timestamp_seconds",
         "certinspect_cert_valid",
+        "certinspect_cert_info",
     }
 
     up = {s.labels["target"]: s.value for s in families["certinspect_up"].samples}
